@@ -681,6 +681,23 @@ enum HookInspector {
         }
         do {
             try out.write(to: url, options: .atomic)
+            // Also symlink hooks.json into any T3 Code isolated Antigravity profile directories
+            // (matching how T3 Code symlinks mcp_config.json and skills from ~/.gemini/config/).
+            let t3ProvidersDir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".t3/userdata/providers/antigravity", isDirectory: true)
+            if let profiles = try? FileManager.default.contentsOfDirectory(at: t3ProvidersDir, includingPropertiesForKeys: nil) {
+                for profile in profiles {
+                    let cfgDir = profile.appendingPathComponent("config", isDirectory: true)
+                    var isDir: ObjCBool = false
+                    if FileManager.default.fileExists(atPath: cfgDir.path, isDirectory: &isDir), isDir.boolValue {
+                        let linkURL = cfgDir.appendingPathComponent("hooks.json")
+                        if FileManager.default.fileExists(atPath: linkURL.path) || (try? FileManager.default.destinationOfSymbolicLink(atPath: linkURL.path)) != nil {
+                            try? FileManager.default.removeItem(at: linkURL)
+                        }
+                        try? FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: url)
+                    }
+                }
+            }
             return true
         } catch {
             return false

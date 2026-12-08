@@ -3,11 +3,13 @@ import Foundation
 enum HookProvider: String {
     case antigravity
     case codex
+    case claude
 
     var displayAgentName: String {
         switch self {
         case .antigravity: return "Gemini"
         case .codex: return "Codex"
+        case .claude: return "Claude"
         }
     }
 }
@@ -182,7 +184,7 @@ enum HookProtocol {
                 obj = ["decision": "deny", "reason": reason]
             }
 
-        case .codex:
+        case .codex, .claude:
             switch outcome {
             case .allow:
                 obj = [

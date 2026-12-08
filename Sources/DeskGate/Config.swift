@@ -7,26 +7,38 @@ enum GateMode: String, Codable, CaseIterable {
     var displayName: String {
         switch self {
         case .countdown: return "Auto-Countdown"
-        case .manual: return "Require Approval"
+        case .manual: return "Ask Every Time"
         }
     }
 }
 
 enum HUDPosition: String, Codable, CaseIterable {
+    case notch = "notch"
     case topRight = "top-right"
     case topCenter = "top-center"
     case bottomRight = "bottom-right"
 
     var displayName: String {
         switch self {
+        case .notch: return "Dynamic Notch"
         case .topRight: return "Top Right"
         case .topCenter: return "Top Center"
         case .bottomRight: return "Bottom Right"
         }
     }
+
+    /// Primary choices shown in the visual Settings display picker.
+    static var pickerCases: [HUDPosition] {
+        [.notch, .topRight, .bottomRight]
+    }
 }
 
-struct DeskGateConfig: Codable {
+enum ToastKind: String {
+    case done
+    case stopped
+}
+
+struct DeskGateConfig: Codable, Equatable {
     /// "countdown" auto-approves after countdownSeconds unless denied/snoozed;
     /// "manual" waits for explicit Allow / Snooze / Deny.
     var mode: GateMode = .countdown
@@ -49,10 +61,10 @@ struct DeskGateConfig: Codable {
     /// If false, read-only agent-desktop commands (snapshot, list-windows, etc.) pass without prompting.
     var gateReadOnly: Bool = false
 
-    /// Show a floating "Agent has control" pill while a lease is active.
+    /// Show a live indicator while a lease is active.
     var showActiveIndicator: Bool = true
 
-    /// Show a brief "Agent is done — desktop is yours" toast when a turn finishes.
+    /// Show a brief confirmation when a turn finishes or is stopped.
     var showDoneToast: Bool = true
 
     /// Play macOS sounds on request and completion.
@@ -60,11 +72,15 @@ struct DeskGateConfig: Codable {
     var requestSound: String = "Ping"
     var doneSound: String = "Glass"
 
-    /// HUD placement on the active display.
-    var position: HUDPosition = .topRight
+    /// HUD style & placement on the active display. Defaults to Dynamic Notch.
+    var position: HUDPosition = .notch
 
     /// Master switch to temporarily bypass gating without editing hooks.
     var enabled: Bool = true
+
+    static let availableSounds: [String] = [
+        "Ping", "Glass", "Pop", "Tink", "Submarine", "Purr", "Hero", "Basso", "None"
+    ]
 
     static var configDir: URL {
         if let custom = ProcessInfo.processInfo.environment["DESK_GATE_HOME"], !custom.isEmpty {
@@ -119,7 +135,7 @@ struct DeskGateConfig: Codable {
         if copy.snoozePresets.isEmpty {
             copy.snoozePresets = [30, 60, 120]
         } else {
-            copy.snoozePresets = copy.snoozePresets.map { max(5, min(300, $0)) }
+            copy.snoozePresets = Array(copy.snoozePresets.map { max(5, min(300, $0)) }.prefix(4))
         }
         return copy
     }
@@ -197,7 +213,7 @@ struct DeskGateConfig: Codable {
             doneSound = value
         case "position":
             guard let pos = HUDPosition(rawValue: value.lowercased()) else {
-                return .failure(.invalidValue("position must be top-right, top-center, or bottom-right"))
+                return .failure(.invalidValue("position must be notch, top-right, top-center, or bottom-right"))
             }
             position = pos
         case "enabled":
@@ -243,6 +259,15 @@ func formatDurationShort(_ seconds: Int) -> String {
     return "\(seconds)s"
 }
 
+func formatDurationVerbose(_ seconds: Int) -> String {
+    if seconds >= 60 && seconds % 60 == 0 {
+        return "\(seconds / 60) min"
+    }
+    return "\(seconds) sec"
+}
+
+// MARK: - Event Logging & Log Reader
+
 func appendEventLog(_ message: String) {
     DeskGateConfig.ensureDirectories()
     let formatter = ISO8601DateFormatter()
@@ -266,4 +291,380 @@ func appendEventLog(_ message: String) {
         let trimmed = lines.suffix(300).joined(separator: "\n")
         try? trimmed.write(to: url, atomically: true, encoding: .utf8)
     }
+}
+
+enum ActivityCategory: String, CaseIterable {
+    case allowed
+    case snoozed
+    case stopped
+    case denied
+    case released
+    case silent
+}
+
+struct ActivityLogEntry: Identifiable, Hashable {
+    let id: String
+    let timestamp: Date?
+    let timeString: String
+    let title: String
+    let subtitle: String
+    let badge: String
+    let category: ActivityCategory
+    let rawLine: String
+}
+
+enum ActivityLogStore {
+    static func load(limit: Int = 100) -> [ActivityLogEntry] {
+        guard let content = try? String(contentsOf: DeskGateConfig.logFile, encoding: .utf8) else {
+            return []
+        }
+        let iso = ISO8601DateFormatter()
+        let timeFmt = DateFormatter()
+        timeFmt.dateFormat = "HH:mm:ss"
+
+        let lines = content.split(separator: "\n").map(String.init).reversed()
+        var entries: [ActivityLogEntry] = []
+
+        for (idx, line) in lines.prefix(limit).enumerated() {
+            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            var date: Date?
+            var body = line
+            if line.hasPrefix("["), let close = line.firstIndex(of: "]") {
+                let ts = String(line[line.index(after: line.startIndex)..<close])
+                date = iso.date(from: ts)
+                let after = line.index(after: close)
+                body = String(line[after...]).trimmingCharacters(in: .whitespaces)
+            }
+            let timeStr = date.map { timeFmt.string(from: $0) } ?? "--:--:--"
+
+            // Skip raw low-level HOOK noise if we want clean human timeline, or parse meaningfully
+            if body.hasPrefix("HOOK ") {
+                continue
+            }
+
+            let entry = parseBody(body, id: "\(idx)-\(timeStr)-\(body.hashValue)", date: date, timeStr: timeStr, raw: line)
+            entries.append(entry)
+        }
+        return entries
+    }
+
+    static func clear() {
+        try? "".write(to: DeskGateConfig.logFile, atomically: true, encoding: .utf8)
+    }
+
+    static func fileSizeDescription() -> String {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: DeskGateConfig.logFile.path),
+              let size = attrs[.size] as? NSNumber else {
+            return "Empty"
+        }
+        let bytes = size.intValue
+        if bytes < 1024 {
+            return "\(bytes) B"
+        }
+        return "\(bytes / 1024) KB"
+    }
+
+    private static func extractField(_ key: String, from body: String) -> String? {
+        guard let range = body.range(of: "\(key)=") else { return nil }
+        let tail = body[range.upperBound...]
+        if key == "reason" || key == "action" {
+            return String(tail).trimmingCharacters(in: .whitespaces)
+        }
+        if let space = tail.firstIndex(of: " ") {
+            return String(tail[..<space])
+        }
+        return String(tail)
+    }
+
+    private static func parseBody(_ body: String, id: String, date: Date?, timeStr: String, raw: String) -> ActivityLogEntry {
+        let agent = extractField("agent", from: body) ?? "Agent"
+        if body.hasPrefix("GRANT") {
+            let reason = extractField("reason", from: body) ?? "Desktop automation"
+            return ActivityLogEntry(
+                id: id,
+                timestamp: date,
+                timeString: timeStr,
+                title: "\(agent) granted desktop control",
+                subtitle: HumanActionFormatter.describe(actionSummary: reason, toolLabel: "agent-desktop"),
+                badge: "Allowed",
+                category: .allowed,
+                rawLine: raw
+            )
+        }
+        if body.hasPrefix("SNOOZE") {
+            let secs = Int(extractField("seconds", from: body) ?? "30") ?? 30
+            return ActivityLogEntry(
+                id: id,
+                timestamp: date,
+                timeString: timeStr,
+                title: "\(agent) snoozed for \(formatDurationShort(secs))",
+                subtitle: "Collapsed while waiting for user",
+                badge: "Snoozed",
+                category: .snoozed,
+                rawLine: raw
+            )
+        }
+        if body.hasPrefix("REVOKE") {
+            return ActivityLogEntry(
+                id: id,
+                timestamp: date,
+                timeString: timeStr,
+                title: "Stopped \(agent) desktop control",
+                subtitle: "Manually stopped by user",
+                badge: "Stopped",
+                category: .stopped,
+                rawLine: raw
+            )
+        }
+        if body.hasPrefix("RELEASE") {
+            return ActivityLogEntry(
+                id: id,
+                timestamp: date,
+                timeString: timeStr,
+                title: "\(agent) finished desktop turn",
+                subtitle: "Desktop control lease released cleanly",
+                badge: "Released",
+                category: .released,
+                rawLine: raw
+            )
+        }
+        if body.hasPrefix("DENY") {
+            let reason = extractField("reason", from: body) ?? "Declined by user"
+            return ActivityLogEntry(
+                id: id,
+                timestamp: date,
+                timeString: timeStr,
+                title: "\(agent) request denied",
+                subtitle: reason,
+                badge: "Denied",
+                category: .denied,
+                rawLine: raw
+            )
+        }
+        return ActivityLogEntry(
+            id: id,
+            timestamp: date,
+            timeString: timeStr,
+            title: body,
+            subtitle: "DeskGate event",
+            badge: "Event",
+            category: .silent,
+            rawLine: raw
+        )
+    }
+}
+
+// MARK: - Connected Agent Hook Inspector
+
+struct AgentHookInfo: Identifiable {
+    let id: String
+    let name: String
+    let subtitle: String
+    let configPath: String
+    let agentKey: String // "codex" or "gemini"
+    let isHooked: Bool
+}
+
+enum HookInspector {
+    static func inspectAll() -> [AgentHookInfo] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let codexPath = "\(home)/.codex/hooks.json"
+        let geminiPath = "\(home)/.gemini/config/hooks.json"
+        let claudePath = "\(home)/.claude/settings.json"
+
+        return [
+            AgentHookInfo(
+                id: "codex",
+                name: "Codex",
+                subtitle: "Computer Use & agent-desktop",
+                configPath: codexPath,
+                agentKey: "codex",
+                isHooked: fileContainsDeskGate(codexPath)
+            ),
+            AgentHookInfo(
+                id: "gemini",
+                name: "Gemini / Antigravity",
+                subtitle: "agent-desktop & desktop MCP",
+                configPath: geminiPath,
+                agentKey: "gemini",
+                isHooked: fileContainsDeskGate(geminiPath)
+            ),
+            AgentHookInfo(
+                id: "claude",
+                name: "Claude Code",
+                subtitle: "Bash agent-desktop & MCP tools",
+                configPath: claudePath,
+                agentKey: "claude",
+                isHooked: fileContainsDeskGate(claudePath)
+            ),
+        ]
+    }
+
+    private static func fileContainsDeskGate(_ path: String) -> Bool {
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
+        return text.contains("desk-gate")
+    }
+
+    /// Safely installs or updates DeskGate hooks for Codex, Gemini, and/or Claude Code
+    /// without overwriting existing user hooks (such as `dcg`).
+    static func installHooks(targets: Set<String>, binaryPath: String = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/bin/desk-gate") -> [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var results: [String] = []
+
+        if targets.contains("codex") {
+            let path = "\(home)/.codex/hooks.json"
+            if installCodexOrClaudeHooks(path: path, provider: "codex", binaryPath: binaryPath, wrapInSettings: false) {
+                results.append("Codex: installed -> \(path)")
+            } else {
+                results.append("Codex: failed -> \(path)")
+            }
+        }
+
+        if targets.contains("gemini") {
+            let path = "\(home)/.gemini/config/hooks.json"
+            if installGeminiHooks(path: path, binaryPath: binaryPath) {
+                results.append("Gemini: installed -> \(path)")
+            } else {
+                results.append("Gemini: failed -> \(path)")
+            }
+        }
+
+        if targets.contains("claude") {
+            let path = "\(home)/.claude/settings.json"
+            if installCodexOrClaudeHooks(path: path, provider: "claude", binaryPath: binaryPath, wrapInSettings: true) {
+                results.append("Claude Code: installed -> \(path)")
+            } else {
+                results.append("Claude Code: failed -> \(path)")
+            }
+        }
+
+        return results
+    }
+
+    private static func installCodexOrClaudeHooks(path: String, provider: String, binaryPath: String, wrapInSettings: Bool) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var root: [String: Any] = [:]
+        if let data = try? Data(contentsOf: url),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            root = parsed
+        }
+
+        var hooksObj = (root["hooks"] as? [String: Any]) ?? [:]
+        let preCmd = "\(binaryPath) hook \(provider) pre-tool"
+        let stopCmd = "\(binaryPath) hook \(provider) stop"
+
+        let preEntry: [String: Any] = [
+            "matcher": "Bash|shell|shell_command|exec_command|.*computer[_-]?use.*|.*agent[_-]?desktop.*",
+            "hooks": [
+                [
+                    "type": "command",
+                    "command": preCmd,
+                    "timeout": 600
+                ]
+            ]
+        ]
+
+        let stopEntry: [String: Any] = [
+            "matcher": ".*",
+            "hooks": [
+                [
+                    "type": "command",
+                    "command": stopCmd,
+                    "timeout": 15
+                ]
+            ]
+        ]
+
+        hooksObj["PreToolUse"] = upsertHookEntry(in: hooksObj["PreToolUse"] as? [[String: Any]] ?? [], replacement: preEntry, matchSubstring: "desk-gate hook \(provider) pre-tool")
+        hooksObj["Stop"] = upsertHookEntry(in: hooksObj["Stop"] as? [[String: Any]] ?? [], replacement: stopEntry, matchSubstring: "desk-gate hook \(provider) stop")
+        root["hooks"] = hooksObj
+
+        guard let out = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
+            return false
+        }
+        do {
+            try out.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func upsertHookEntry(in list: [[String: Any]], replacement: [String: Any], matchSubstring: String) -> [[String: Any]] {
+        var result: [[String: Any]] = []
+        var replaced = false
+        for item in list {
+            let subhooks = item["hooks"] as? [[String: Any]] ?? []
+            let matches = subhooks.contains { ($0["command"] as? String)?.contains(matchSubstring) == true }
+            if matches {
+                if !replaced {
+                    result.append(replacement)
+                    replaced = true
+                }
+            } else {
+                result.append(item)
+            }
+        }
+        if !replaced {
+            result.append(replacement)
+        }
+        return result
+    }
+
+    private static func installGeminiHooks(path: String, binaryPath: String) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        var root: [String: Any] = [:]
+        if let data = try? Data(contentsOf: url),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            root = parsed
+        }
+
+        root["desk-gate"] = [
+            "PreToolUse": [
+                [
+                    "matcher": "run_command|.*computer[_-]?use.*|.*agent[_-]?desktop.*",
+                    "hooks": [
+                        [
+                            "type": "command",
+                            "command": "\(binaryPath) hook antigravity pre-tool",
+                            "timeout": 600
+                        ]
+                    ]
+                ]
+            ],
+            "Stop": [
+                [
+                    "matcher": ".*",
+                    "hooks": [
+                        [
+                            "type": "command",
+                            "command": "\(binaryPath) hook antigravity stop",
+                            "timeout": 15
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        guard let out = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
+            return false
+        }
+        do {
+            try out.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    static let globalAgentRuleSnippet = """
+    ## Desktop Control (DeskGate)
+    - Desktop automation (`agent-desktop` and `computer_use`) is gated by `desk-gate`, which warns the user before control begins and notifies them when the turn finishes.
+    - Prefer read-only inspection (`agent-desktop snapshot`, `list-windows`, `screenshot`) before mutating UI actions, and batch desktop actions in a single turn so the user is only prompted once.
+    - If a desktop tool call is denied or revoked by `desk-gate`, stop attempting desktop control immediately, tell the user what you need to do on screen, and wait for their confirmation before retrying.
+    """
 }

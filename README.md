@@ -1,6 +1,44 @@
-# DeskGate (`desk-gate`)
+# DeskGate (`desk-gate` + `DeskGate.app`)
 
-A lightweight native macOS desktop-control gatekeeper for **Codex** (Codex Computer Use + `agent-desktop`) and **Gemini / Antigravity** (`agent-desktop` + desktop MCP tools).
+A native macOS Dynamic Notch desktop-control gatekeeper for **Codex** (Codex Computer Use + `agent-desktop`), **Gemini / Antigravity** (`agent-desktop` + desktop MCP tools), and **Claude Code** (`Bash` `agent-desktop` + MCP tools).
+
+## Architecture
+
+- **Frontend UI (`/Applications/DeskGate.app`)**: Standard macOS SwiftUI Settings app in `/Applications` and Spotlight. Quitting it (`⌘Q`) removes it from the Dock with zero idle background process.
+- **CLI & Hook Backend (`~/.local/bin/desk-gate`)**: Symlinked to `DeskGate.app/Contents/MacOS/desk-gate`. Lifecycle hooks invoke it on demand so desktop protection stays active even when the Settings app is closed.
+
+## Build & Install
+
+```bash
+./scripts/build-app.sh
+desk-gate install-hooks --agent all
+desk-gate doctor
+```
+
+## UI Inspection & Testing Flows
+
+```bash
+# Open Settings (optionally jump straight to a tab)
+desk-gate settings
+desk-gate settings --tab timing      # general | timing | agents | activity
+
+# Non-destructive HUD state previews (never mutates config.json or active leases)
+desk-gate preview prompt --agent Codex
+desk-gate preview manual --agent Gemini
+desk-gate preview conflict --agent Gemini
+desk-gate preview snooze --agent Codex
+desk-gate preview active --agent Codex --duration 4
+desk-gate preview done --agent Codex
+desk-gate preview stopped --agent Codex
+desk-gate preview tour               # Cycles through every HUD state automatically
+
+# Override placement for testing without changing config
+desk-gate preview prompt --position top-right
+desk-gate preview active --position notch --duration 3 --silent
+
+# Full interactive live demo (Request -> Active Ear -> Done Flash)
+desk-gate test --agent Codex
+```
 
 ## What it does
 
@@ -34,7 +72,7 @@ desk-gate config set mode manual            # or 'countdown'
 desk-gate config set countdownSeconds 8     # 1-60 seconds
 desk-gate config set snoozePresets 30,60,120
 desk-gate config set gateReadOnly false
-desk-gate config set position top-right     # top-right | top-center | bottom-right
+desk-gate config set position notch         # notch (default) | top-right | bottom-right
 desk-gate config set enabled false          # temporarily bypass gating
 
 # Emergency manual revoke / release

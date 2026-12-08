@@ -163,6 +163,7 @@ enum LeaseManager {
                 _ = spawnDetached(arguments: [
                     "_toast",
                     "--agent", lease.agentName,
+                    "--kind", "done",
                     "--message", "\(lease.agentName) is done — desktop is yours"
                 ])
             }

@@ -1,29 +1,38 @@
+import Darwin
 import Foundation
 
 func printUsage() {
     let text = """
-    desk-gate — macOS desktop-control gatekeeper for Codex & Gemini agents
+    desk-gate — macOS Dynamic Notch desktop-control gatekeeper for Codex, Gemini & Claude
 
     USAGE:
-      desk-gate hook <antigravity|codex> <pre-tool|stop>   Run as a lifecycle hook (reads stdin JSON)
+      desk-gate hook <antigravity|codex|claude> <pre-tool|stop>
+                                                           Run as a lifecycle hook (reads stdin JSON)
       desk-gate request [--agent NAME] [--reason TEXT] [--session ID] [--force]
                                                            Request desktop control interactively
-      desk-gate release [--session ID | --all] [--silent]  Release control and show done toast
-      desk-gate revoke  [--session ID | --all]             Immediately revoke active control lease(s)
+      desk-gate release [--session ID | --all] [--silent]  Release control and show done flash
+      desk-gate revoke  [--session ID | --all]             Immediately stop active control lease(s)
       desk-gate status                                     Show active leases and config summary
-      desk-gate config                                     Show ~/.config/desk-gate/config.json
-      desk-gate config set <key> <value>                   Update a config setting
-      desk-gate config reset                               Reset config to defaults
-      desk-gate settings                                   Open the macOS visual settings window
-      desk-gate test [--agent NAME]                        Show a live interactive test HUD
+      desk-gate doctor                                     Verify app, hooks, config & notch displays
+      desk-gate install-hooks [--agent codex|gemini|claude|all]
+                                                           Install/update lifecycle hooks safely
+      desk-gate config [show|path|reset|set <key> <value>] Inspect or update config.json
+      desk-gate settings [--tab general|timing|agents|activity]
+                                                           Open the DeskGate macOS Settings app window
+      desk-gate test [--agent NAME]                        Run a live interactive HUD lifecycle demo
+      desk-gate preview <state> [--agent NAME] [--position notch|top-right|bottom-right]
+                        [--duration SEC] [--reason TEXT] [--silent]
+                                                           Inspect any HUD UI state non-destructively:
+                                                           prompt | manual | conflict | snooze |
+                                                           active | done | stopped | tour
 
     COMMON SETTINGS:
-      desk-gate config set mode countdown        # Auto-countdown (default) or 'manual'
+      desk-gate config set mode countdown        # Auto-Countdown (default) or 'manual'
       desk-gate config set countdownSeconds 5    # Seconds before auto-approval (1-60)
       desk-gate config set snoozePresets 30,60,120
       desk-gate config set gateReadOnly false    # Let snapshot/list-windows pass silently
       desk-gate config set soundEnabled true
-      desk-gate config set position top-right    # top-right | top-center | bottom-right
+      desk-gate config set position notch        # notch (default) | top-right | bottom-right
     """
     print(text)
 }
@@ -33,9 +42,24 @@ func flagValue(_ flag: String, in args: [String]) -> String? {
     return args[idx + 1]
 }
 
-let args = Array(CommandLine.arguments.dropFirst())
+func parseSettingsTab(_ raw: String?) -> SettingsTab {
+    switch raw?.lowercased() {
+    case "timing", "snooze": return .timing
+    case "agents", "hooks": return .agents
+    case "activity", "log", "logs": return .activity
+    default: return .general
+    }
+}
+
+// Strip macOS LaunchServices process serial number flags (-psn_...)
+let args = Array(CommandLine.arguments.dropFirst()).filter { !$0.hasPrefix("-psn_") }
 
 guard let command = args.first else {
+    // Launched from Finder / Spotlight / Dock (.app bundle with non-TTY stdin) -> open Settings UI
+    if isatty(STDIN_FILENO) == 0 {
+        HUDRunner.runSettingsWindow(initialTab: .general)
+        exit(0)
+    }
     printUsage()
     exit(0)
 }
@@ -49,7 +73,7 @@ case "-h", "--help", "help":
 
 case "hook":
     guard subArgs.count >= 2, let provider = HookProvider(rawValue: subArgs[0].lowercased()) else {
-        fputs("Usage: desk-gate hook <antigravity|codex> <pre-tool|stop>\n", stderr)
+        fputs("Usage: desk-gate hook <antigravity|codex|claude> <pre-tool|stop>\n", stderr)
         exit(1)
     }
     let code = HookProtocol.handle(provider: provider, event: subArgs[1])
@@ -136,6 +160,45 @@ case "status":
     }
     exit(0)
 
+case "doctor":
+    let config = DeskGateConfig.load()
+    let fm = FileManager.default
+    let appExists = fm.fileExists(atPath: "/Applications/DeskGate.app")
+    let binPath = "\(fm.homeDirectoryForCurrentUser.path)/.local/bin/desk-gate"
+    let resolvedBin = (try? fm.destinationOfSymbolicLink(atPath: binPath)) ?? binPath
+
+    print("DeskGate Doctor")
+    print("  App bundle:     \(appExists ? "/Applications/DeskGate.app (installed)" : "not installed")")
+    print("  CLI binary:     \(binPath) -> \(resolvedBin)")
+    print("  Gating enabled: \(config.enabled) (mode=\(config.mode.rawValue), position=\(config.position.rawValue))")
+    print("  Agent hooks:")
+    for hook in HookInspector.inspectAll() {
+        let mark = hook.isHooked ? "OK" : "MISSING"
+        print("    [\(mark)] \(hook.name) — \(hook.configPath)")
+    }
+    print("  Displays:")
+    for line in HUDPlacement.screenDiagnostics() {
+        print("    - \(line)")
+    }
+    exit(0)
+
+case "install-hooks":
+    let agentArg = (flagValue("--agent", in: subArgs) ?? "all").lowercased()
+    let targets: Set<String>
+    switch agentArg {
+    case "all": targets = ["codex", "gemini", "claude"]
+    case "antigravity", "gemini": targets = ["gemini"]
+    case "codex": targets = ["codex"]
+    case "claude": targets = ["claude"]
+    default:
+        fputs("Unknown agent: \(agentArg). Use codex, gemini, claude, or all.\n", stderr)
+        exit(1)
+    }
+    for line in HookInspector.installHooks(targets: targets) {
+        print(line)
+    }
+    exit(0)
+
 case "config":
     if subArgs.isEmpty || subArgs[0] == "show" || subArgs[0] == "path" {
         let cfg = DeskGateConfig.load()
@@ -171,10 +234,70 @@ case "config":
     exit(1)
 
 case "settings":
-    HUDRunner.runSettingsWindow()
+    let tab = parseSettingsTab(flagValue("--tab", in: subArgs))
+    HUDRunner.runSettingsWindow(initialTab: tab)
+    exit(0)
+
+case "preview":
+    let state = subArgs.first(where: { !$0.hasPrefix("-") }) ?? "prompt"
+    let agent = flagValue("--agent", in: subArgs) ?? (state == "conflict" ? "Gemini" : "Codex")
+    let reason = flagValue("--reason", in: subArgs)
+    let posOverride = flagValue("--position", in: subArgs).flatMap { HUDPosition(rawValue: $0.lowercased()) }
+    let durOverride = flagValue("--duration", in: subArgs).flatMap { Double($0) }
+    let silent = subArgs.contains("--silent")
+
+    if state.lowercased() == "tour" || state.lowercased() == "all" {
+        let stepDur = durOverride ?? 2.4
+        let steps: [(String, String, String?)] = [
+            ("prompt", "Codex", "agent-desktop click @s1:e4"),
+            ("conflict", "Gemini", "agent-desktop type \"Reply in Mail\""),
+            ("snooze", "Codex", nil),
+            ("active", "Codex", nil),
+            ("done", "Codex", nil),
+            ("stopped", "Codex", nil),
+        ]
+        for (st, ag, rsn) in steps {
+            print("Previewing state: \(st) (\(ag))")
+            HUDRunner.runPreview(
+                state: st,
+                agentName: ag,
+                reason: rsn,
+                positionOverride: posOverride,
+                durationOverride: stepDur,
+                silent: silent
+            )
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+        exit(0)
+    }
+
+    HUDRunner.runPreview(
+        state: state,
+        agentName: agent,
+        reason: reason,
+        positionOverride: posOverride,
+        durationOverride: durOverride,
+        silent: silent
+    )
     exit(0)
 
 case "test":
+    if let state = flagValue("--state", in: subArgs) {
+        let agent = flagValue("--agent", in: subArgs) ?? "Codex"
+        let reason = flagValue("--reason", in: subArgs)
+        let posOverride = flagValue("--position", in: subArgs).flatMap { HUDPosition(rawValue: $0.lowercased()) }
+        let durOverride = flagValue("--duration", in: subArgs).flatMap { Double($0) }
+        HUDRunner.runPreview(
+            state: state,
+            agentName: agent,
+            reason: reason,
+            positionOverride: posOverride,
+            durationOverride: durOverride,
+            silent: subArgs.contains("--silent")
+        )
+        exit(0)
+    }
+
     let agent = flagValue("--agent", in: subArgs) ?? "Codex"
     let session = "test-\(UUID().uuidString.prefix(8))"
     let config = DeskGateConfig.load()
@@ -207,7 +330,9 @@ case "_pill":
 case "_toast":
     let agent = flagValue("--agent", in: subArgs) ?? "Agent"
     let message = flagValue("--message", in: subArgs) ?? "\(agent) is done — desktop is yours"
-    HUDRunner.runDoneToast(agentName: agent, message: message)
+    let kindStr = flagValue("--kind", in: subArgs) ?? "done"
+    let kind = ToastKind(rawValue: kindStr.lowercased()) ?? .done
+    HUDRunner.runDoneToast(agentName: agent, message: message, kind: kind)
     exit(0)
 
 default:

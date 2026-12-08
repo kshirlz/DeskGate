@@ -525,16 +525,22 @@ struct AgentHookInfo: Identifiable {
     let name: String
     let subtitle: String
     let configPath: String
-    let agentKey: String // "codex" or "gemini"
+    let agentKey: String // "codex", "gemini", or "claude"
     let isHooked: Bool
+    let needsApproval: Bool
+    let approvalHint: String?
 }
 
 enum HookInspector {
     static func inspectAll() -> [AgentHookInfo] {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let codexPath = "\(home)/.codex/hooks.json"
+        let codexConfigPath = "\(home)/.codex/config.toml"
         let geminiPath = "\(home)/.gemini/config/hooks.json"
         let claudePath = "\(home)/.claude/settings.json"
+
+        let codexHooked = fileContainsDeskGate(codexPath)
+        let codexTrusted = codexHooked && codexHooksHaveTrustEntry(hooksPath: codexPath, configTomlPath: codexConfigPath)
 
         return [
             AgentHookInfo(
@@ -543,23 +549,29 @@ enum HookInspector {
                 subtitle: "Computer Use & agent-desktop",
                 configPath: codexPath,
                 agentKey: "codex",
-                isHooked: fileContainsDeskGate(codexPath)
+                isHooked: codexHooked,
+                needsApproval: codexHooked && !codexTrusted,
+                approvalHint: (codexHooked && !codexTrusted) ? "Run /hooks in Codex CLI (or Codex app → Settings → Hooks) to approve DeskGate" : nil
             ),
             AgentHookInfo(
                 id: "gemini",
                 name: "Gemini / Antigravity",
-                subtitle: "agent-desktop & desktop MCP",
+                subtitle: "agent-desktop & MCP",
                 configPath: geminiPath,
                 agentKey: "gemini",
-                isHooked: fileContainsDeskGate(geminiPath)
+                isHooked: fileContainsDeskGate(geminiPath),
+                needsApproval: false,
+                approvalHint: nil
             ),
             AgentHookInfo(
                 id: "claude",
                 name: "Claude Code",
-                subtitle: "Bash agent-desktop & MCP tools",
+                subtitle: "Bash agent-desktop & MCP",
                 configPath: claudePath,
                 agentKey: "claude",
-                isHooked: fileContainsDeskGate(claudePath)
+                isHooked: fileContainsDeskGate(claudePath),
+                needsApproval: false,
+                approvalHint: nil
             ),
         ]
     }
@@ -567,6 +579,16 @@ enum HookInspector {
     private static func fileContainsDeskGate(_ path: String) -> Bool {
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return false }
         return text.contains("desk-gate")
+    }
+
+    /// Codex 0.174+ requires user-level hooks in `~/.codex/hooks.json` to be approved via `/hooks`
+    /// (persisted under `[hooks.state."...hooks.json:..."]` with `trusted_hash` or `trusted_content_hash` in `~/.codex/config.toml`).
+    private static func codexHooksHaveTrustEntry(hooksPath: String, configTomlPath: String) -> Bool {
+        guard let toml = try? String(contentsOfFile: configTomlPath, encoding: .utf8) else { return false }
+        let hasHooksState = toml.contains("[hooks.state") || toml.contains("hooks.state.")
+        let hasHooksFileRef = toml.contains("hooks.json")
+        let hasTrustedHash = toml.contains("trusted_hash") || toml.contains("trusted_content_hash")
+        return hasHooksState && hasHooksFileRef && hasTrustedHash
     }
 
     /// Safely installs or updates DeskGate hooks for Codex, Gemini, and/or Claude Code
@@ -620,7 +642,7 @@ enum HookInspector {
         let stopCmd = "\(binaryPath) hook \(provider) stop"
 
         let preEntry: [String: Any] = [
-            "matcher": "Bash|shell|shell_command|exec_command|.*computer[_-]?use.*|.*agent[_-]?desktop.*",
+            "matcher": "Bash|exec|shell|shell_command|exec_command|local_shell|.*computer[_-]?use.*|.*agent[_-]?desktop.*",
             "hooks": [
                 [
                     "type": "command",

@@ -11,10 +11,10 @@ enum HumanActionFormatter {
 
         // Handle `agent-desktop [--headed] <subcommand> ...`
         if trimmed.hasPrefix("agent-desktop ") {
-            var rest = String(trimmed.dropFirst("agent-desktop ".count))
-            if rest.hasPrefix("--headed ") {
-                rest = String(rest.dropFirst("--headed ".count))
-            }
+            let rest = String(trimmed.dropFirst("agent-desktop ".count))
+                .replacingOccurrences(of: "--headed ", with: "")
+                .replacingOccurrences(of: " --headed", with: "")
+                .trimmingCharacters(in: .whitespaces)
             let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
             let verb = parts.first?.lowercased() ?? ""
             let tail = parts.count > 1 ? parts[1] : ""

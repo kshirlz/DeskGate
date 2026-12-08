@@ -56,10 +56,14 @@ enum ToolClassifier {
     static func classify(toolName: String, args: [String: Any], config: DeskGateConfig) -> ToolClassification {
         let lowerName = toolName.lowercased()
 
-        // 1. Shell tool calls (run_command, Bash, shell, exec_command, shell_command)
+        // 1. Shell & code-mode exec tool calls (run_command, Bash, exec, shell, exec_command, shell_command)
         if isShellTool(lowerName) {
             if let command = extractShellCommand(from: args) {
-                return classifyShellCommand(command, config: config)
+                let direct = classifyShellCommand(command, config: config)
+                if direct.isDesktopTool || lowerName != "exec" {
+                    return direct
+                }
+                return classifyCodeModeExec(command, config: config)
             }
             return ToolClassification(shouldGate: false, isDesktopTool: false, isReadOnly: true, toolLabel: toolName, actionSummary: "")
         }
@@ -101,7 +105,7 @@ enum ToolClassifier {
 
     static func isShellTool(_ lowerName: String) -> Bool {
         let shellNames: Set<String> = [
-            "run_command", "bash", "shell", "exec_command", "shell_command", "terminal", "local_shell"
+            "run_command", "bash", "exec", "shell", "exec_command", "shell_command", "terminal", "local_shell"
         ]
         return shellNames.contains(lowerName)
     }
@@ -137,7 +141,7 @@ enum ToolClassifier {
     }
 
     static func extractShellCommand(from args: [String: Any]) -> String? {
-        for key in ["CommandLine", "command", "cmd", "commandLine", "script"] {
+        for key in ["CommandLine", "command", "cmd", "commandLine", "script", "code", "input"] {
             if let str = args[key] as? String, !str.isEmpty {
                 return str
             }
@@ -146,6 +150,97 @@ enum ToolClassifier {
             }
         }
         return nil
+    }
+
+    /// Inspects Codex code-mode `exec` JavaScript cells (e.g. `await tools.exec_command({cmd:"agent-desktop --headed ..."})`)
+    /// by extracting quoted string literals and classifying embedded `agent-desktop` commands or computer-use tool calls.
+    static func classifyCodeModeExec(_ source: String, config: DeskGateConfig) -> ToolClassification {
+        let lowerSource = source.lowercased()
+        if lowerSource.contains("tools.computer_use") || lowerSource.contains("computer_use(") {
+            return ToolClassification(
+                shouldGate: true,
+                isDesktopTool: true,
+                isReadOnly: false,
+                toolLabel: "Codex Computer Use",
+                actionSummary: "computer_use"
+            )
+        }
+
+        let literals = extractQuotedStringLiterals(from: source)
+        var foundAny = false
+        var needsGate = false
+        var bestSummary = ""
+
+        for literal in literals where literal.contains("agent-desktop") {
+            let res = classifyShellCommand(literal, config: config)
+            if res.isDesktopTool {
+                foundAny = true
+                if res.shouldGate {
+                    needsGate = true
+                    if bestSummary.isEmpty {
+                        bestSummary = res.actionSummary
+                    }
+                } else if bestSummary.isEmpty {
+                    bestSummary = res.actionSummary
+                }
+            }
+        }
+
+        if !foundAny {
+            return ToolClassification(shouldGate: false, isDesktopTool: false, isReadOnly: true, toolLabel: "exec", actionSummary: "")
+        }
+
+        return ToolClassification(
+            shouldGate: needsGate,
+            isDesktopTool: true,
+            isReadOnly: !needsGate,
+            toolLabel: "agent-desktop",
+            actionSummary: bestSummary
+        )
+    }
+
+    private static func extractQuotedStringLiterals(from source: String) -> [String] {
+        var results: [String] = []
+        let chars = Array(source)
+        var i = 0
+        while i < chars.count {
+            let quote = chars[i]
+            if quote == "\"" || quote == "'" || quote == "`" {
+                i += 1
+                var buf = ""
+                var escaped = false
+                while i < chars.count {
+                    let c = chars[i]
+                    if escaped {
+                        switch c {
+                        case "n": buf.append("\n")
+                        case "t": buf.append("\t")
+                        default: buf.append(c)
+                        }
+                        escaped = false
+                        i += 1
+                        continue
+                    }
+                    if c == "\\" {
+                        escaped = true
+                        i += 1
+                        continue
+                    }
+                    if c == quote {
+                        i += 1
+                        break
+                    }
+                    buf.append(c)
+                    i += 1
+                }
+                if !buf.isEmpty {
+                    results.append(buf)
+                }
+            } else {
+                i += 1
+            }
+        }
+        return results
     }
 
     static func summarizeComputerUse(toolName: String, args: [String: Any]) -> String {

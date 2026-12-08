@@ -195,7 +195,23 @@ enum HookProtocol {
                 obj = ["decision": "deny", "reason": reason]
             }
 
-        case .codex, .claude:
+        case .codex:
+            switch outcome {
+            case .allow:
+                // Codex 0.174+ rejects `permissionDecision: "allow"` on PreToolUse;
+                // returning `{}` with exit 0 is the documented allow response.
+                obj = [:]
+            case .deny(let reason):
+                obj = [
+                    "hookSpecificOutput": [
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason
+                    ]
+                ]
+            }
+
+        case .claude:
             switch outcome {
             case .allow:
                 obj = [

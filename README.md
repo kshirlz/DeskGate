@@ -28,6 +28,7 @@ When AI coding agents take over your mouse and keyboard, they normally do it wit
 ### Option 1: Download `DeskGate.app` (macOS 14+)
 1. Download the latest `DeskGate.dmg` (or `.zip`) from **GitHub Releases** and drag **DeskGate** into `/Applications`.
 2. Open **DeskGate**, go to **Agents & Hooks**, and click **Install CLI & Hooks** (symlinks `~/.local/bin/desk-gate` and wires hooks for Codex, Gemini / Antigravity, and Claude Code).
+3. **Codex one-time approval**: Codex `0.174+` requires user-level hooks in `~/.codex/hooks.json` to be explicitly trusted before they run — run `/hooks` in Codex CLI (or open **Codex app → Settings → Hooks**) and approve the DeskGate hooks.
 
 ### Option 2: Build from Source (Swift 6 / macOS 14+)
 ```bash
@@ -49,7 +50,7 @@ desk-gate settings --tab timing      # general | timing | agents | activity
 desk-gate preview tour               # Cycles through every HUD state automatically
 desk-gate preview prompt --agent Codex
 desk-gate preview manual --agent Gemini
-desk-gate preview conflict --agent Gemini
+desk-gate preview queued --agent Gemini
 desk-gate preview snooze --agent Gemini
 desk-gate preview active --agent Codex --duration 4
 desk-gate preview done --agent Codex

@@ -826,27 +826,22 @@ private final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 
     func showAndRun() {
-        let w: CGFloat = 836
-        let h: CGFloat = 610
+        let w: CGFloat = 860
+        let h: CGFloat = 630
 
-        window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: w, height: h),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
-            backing: .buffered,
-            defer: false
-        )
-        window.title = "DeskGate Settings"
-        window.titleVisibility = .hidden
-        window.titlebarAppearsTransparent = true
+        let hostingController = NSHostingController(rootView: DeskGateSettingsView(initialTab: initialTab))
+        hostingController.view.frame = NSRect(x: 0, y: 0, width: w, height: h)
+
+        window = NSWindow(contentViewController: hostingController)
+        window.setContentSize(NSSize(width: w, height: h))
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.title = "DeskGate"
+        window.toolbarStyle = .unified
+        window.titlebarSeparatorStyle = .none
         window.isMovableByWindowBackground = false
-        window.minSize = NSSize(width: 760, height: 560)
+        window.minSize = NSSize(width: 780, height: 560)
         window.delegate = self
         window.center()
-
-        let hosting = NSHostingView(rootView: DeskGateSettingsView(initialTab: initialTab))
-        hosting.frame = NSRect(x: 0, y: 0, width: w, height: h)
-        hosting.autoresizingMask = [.width, .height]
-        window.contentView = hosting
 
         installStandardMenu()
 

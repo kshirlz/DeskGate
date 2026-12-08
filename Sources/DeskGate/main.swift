@@ -173,8 +173,11 @@ case "doctor":
     print("  Gating enabled: \(config.enabled) (mode=\(config.mode.rawValue), position=\(config.position.rawValue))")
     print("  Agent hooks:")
     for hook in HookInspector.inspectAll() {
-        let mark = hook.isHooked ? "OK" : "MISSING"
+        let mark = !hook.isHooked ? "MISSING" : (hook.needsApproval ? "APPROVE" : "OK")
         print("    [\(mark)] \(hook.name) — \(hook.configPath)")
+        if let hint = hook.approvalHint {
+            print("            ↳ \(hint)")
+        }
     }
     print("  Displays:")
     for line in HUDPlacement.screenDiagnostics() {
@@ -196,6 +199,11 @@ case "install-hooks":
     }
     for line in HookInspector.installHooks(targets: targets) {
         print(line)
+    }
+    if targets.contains("codex"),
+       let codexInfo = HookInspector.inspectAll().first(where: { $0.id == "codex" }),
+       let hint = codexInfo.approvalHint {
+        print("  Note: \(hint)")
     }
     exit(0)
 

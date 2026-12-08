@@ -150,12 +150,119 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    var codexAppURL: URL? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.openai.codex")
+    }
+
+    func copySlashHooksCommand() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("/hooks", forType: .string)
+    }
+
+    /// Launches Terminal with an interactive `codex` session and copies `/hooks` to the clipboard
+    /// so the user can approve DeskGate's hooks in one step without needing Automation permissions.
+    func openCodexCLIForApproval() {
+        copySlashHooksCommand()
+        DeskGateConfig.ensureDirectories()
+        let scriptURL = DeskGateConfig.configDir.appendingPathComponent("approve-codex.command")
+        let script = """
+        #!/bin/zsh
+        clear
+        echo "╔══════════════════════════════════════════════════════════╗"
+        echo "║  DeskGate · Approve Codex Hooks (one-time setup)        ║"
+        echo "╚══════════════════════════════════════════════════════════╝"
+        echo ""
+        echo "  '/hooks' has been copied to your clipboard."
+        echo "  1. Paste (⌘V) or type /hooks in Codex and press Enter"
+        echo "  2. Approve DeskGate's PreToolUse and Stop hooks"
+        echo "  3. Press Ctrl+C when done — DeskGate updates automatically"
+        echo ""
+        export PATH="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH"
+        if command -v codex >/dev/null 2>&1; then
+          exec codex
+        else
+          echo "Codex CLI ('codex') was not found on PATH."
+          echo "Open the Codex desktop app → Settings → Hooks to approve DeskGate."
+          read -k 1 "?Press any key to close..."
+        fi
+        """
+        do {
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+            NSWorkspace.shared.open(scriptURL)
+        } catch {
+            // Fallback: reveal hooks.json so user can inspect
+            revealPath("\(FileManager.default.homeDirectoryForCurrentUser.path)/.codex/hooks.json")
+        }
+    }
+
+    func openCodexApp() {
+        copySlashHooksCommand()
+        guard let url = codexAppURL else { return }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = true
+        NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: nil)
+    }
+
     func installCLIAndHooks() {
         let msg = HookInspector.installCLIAndHooks()
         refreshRuntimeData()
         installFeedback = msg
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
             self?.installFeedback = nil
+        }
+    }
+}
+
+// MARK: - macOS 26+ Liquid Glass Control Helpers
+
+private extension View {
+    @ViewBuilder
+    func liquidGlassPrimaryButton(tint: Color? = nil) -> some View {
+        if #available(macOS 26.0, *) {
+            if let tint = tint {
+                self
+                    .buttonStyle(.glassProminent)
+                    .tint(tint)
+                    .buttonBorderShape(.capsule)
+            } else {
+                self
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
+            }
+        } else {
+            if let tint = tint {
+                self
+                    .buttonStyle(.borderedProminent)
+                    .tint(tint)
+                    .buttonBorderShape(.capsule)
+            } else {
+                self
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.capsule)
+            }
+        }
+    }
+
+    @ViewBuilder
+    func liquidGlassSecondaryButton() -> some View {
+        if #available(macOS 26.0, *) {
+            self
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+        } else {
+            self
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+        }
+    }
+
+    @ViewBuilder
+    func softScrollEdgeIfAvailable() -> some View {
+        if #available(macOS 26.0, *) {
+            self.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
         }
     }
 }
@@ -171,208 +278,233 @@ struct DeskGateSettingsView: View {
         _selectedTab = State(initialValue: initialTab)
     }
 
-    var body: some View {
-        HStack(spacing: 0) {
-            sidebar
-                .frame(width: 214)
-
-            Divider()
-
-            VStack(spacing: 0) {
-                toolbar
-                Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        switch selectedTab {
-                        case .general:
-                            GeneralTabView(store: store)
-                        case .timing:
-                            TimingTabView(store: store)
-                        case .agents:
-                            AgentsTabView(store: store)
-                        case .activity:
-                            ActivityTabView(store: store, filter: $activityFilter)
-                        }
-                    }
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 16)
+    private var selectionBinding: Binding<SettingsTab?> {
+        Binding(
+            get: { selectedTab },
+            set: { newValue in
+                if let tab = newValue {
+                    selectedTab = tab
+                    store.refreshRuntimeData()
                 }
-                .background(Color(nsColor: .windowBackgroundColor))
             }
-        }
-        .frame(minWidth: 760, idealWidth: 836, minHeight: 560, idealHeight: 610)
+        )
     }
 
-    // MARK: Sidebar
+    private var hasPendingApproval: Bool {
+        store.hooks.contains(where: \.needsApproval)
+    }
 
-    private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // App Identity Header
-            HStack(spacing: 9) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(red: 0.14, green: 0.15, blue: 0.18), Color(red: 0.08, green: 0.09, blue: 0.11)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .shadow(color: .black.opacity(0.18), radius: 3, y: 1.5)
-                    Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-                .frame(width: 28, height: 28)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("DeskGate")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Text("Desktop Control Gate")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 38)
-            .padding(.bottom, 16)
-
-            // Navigation Rows
-            VStack(spacing: 2) {
-                ForEach(SettingsTab.allCases) { tab in
-                    let isSelected = selectedTab == tab
-                    Button {
-                        selectedTab = tab
-                        store.refreshRuntimeData()
-                    } label: {
+    var body: some View {
+        NavigationSplitView(columnVisibility: .constant(.all)) {
+            List(selection: selectionBinding) {
+                Section {
+                    ForEach(SettingsTab.allCases) { tab in
                         HStack(spacing: 9) {
                             Image(systemName: tab.icon)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(isSelected ? .white : Color.accentColor)
-                                .frame(width: 16)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(selectedTab == tab ? Color.white : Color.accentColor)
+                                .frame(width: 18)
 
                             Text(tab.rawValue)
                                 .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(isSelected ? .white : .primary)
+                                .lineLimit(1)
 
-                            Spacer()
+                            Spacer(minLength: 4)
 
-                            if tab == .agents && store.hookedAgentCount > 0 {
-                                Text("\(store.hookedAgentCount)")
-                                    .font(.system(size: 11).monospacedDigit())
-                                    .foregroundStyle(isSelected ? Color.white.opacity(0.85) : .secondary)
+                            if tab == .agents {
+                                if hasPendingApproval {
+                                    Circle()
+                                        .fill(selectedTab == tab ? Color.white : Color.orange)
+                                        .frame(width: 7, height: 7)
+                                } else if store.hookedAgentCount > 0 {
+                                    Text("\(store.hookedAgentCount)")
+                                        .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                        .foregroundStyle(selectedTab == tab ? Color.white.opacity(0.85) : .secondary)
+                                }
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .frame(height: 30)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(isSelected ? Color.accentColor : Color.clear)
-                        )
-                        .contentShape(Rectangle())
+                        .padding(.vertical, 3)
+                        .tag(tab)
                     }
-                    .buttonStyle(.plain)
+                } header: {
+                    sidebarIdentityHeader
+                        .textCase(nil)
+                        .padding(.bottom, 6)
                 }
             }
-            .padding(.horizontal, 10)
-
-            Spacer()
-
-            // Connected Status Footer
-            Divider()
-                .padding(.horizontal, 12)
-
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(store.hookedAgentCount > 0 ? Color.green : Color.orange)
-                    .frame(width: 7, height: 7)
-                Text(hookSummaryLabel)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            .listStyle(.sidebar)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                sidebarStatusFooter
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 12)
+            .frame(minWidth: 218)
+            .navigationSplitViewColumnWidth(min: 218, ideal: 228, max: 256)
+            .toolbar(removing: .sidebarToggle)
+        } detail: {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    switch selectedTab {
+                    case .general:
+                        GeneralTabView(store: store)
+                    case .timing:
+                        TimingTabView(store: store)
+                    case .agents:
+                        AgentsTabView(store: store)
+                    case .activity:
+                        ActivityTabView(store: store, filter: $activityFilter)
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.top, 10)
+                .padding(.bottom, 22)
+            }
+            .softScrollEdgeIfAvailable()
+            .navigationTitle(selectedTab.rawValue)
+            .toolbar {
+                detailToolbarContent
+            }
         }
-        .background(VisualEffectBackdrop(material: .sidebar))
+        .frame(minWidth: 780, idealWidth: 860, minHeight: 560, idealHeight: 630)
+    }
+
+    // MARK: Sidebar Identity & Footer
+
+    private var sidebarIdentityHeader: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(red: 0.16, green: 0.17, blue: 0.21), Color(red: 0.07, green: 0.08, blue: 0.10)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
+                    )
+                    .shadow(color: .black.opacity(0.16), radius: 3, y: 1.5)
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            .frame(width: 30, height: 30)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("DeskGate")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text("Desktop Control Gate")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private var sidebarStatusFooter: some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(hasPendingApproval || store.hookedAgentCount == 0 ? Color.orange : Color.green)
+                .frame(width: 7, height: 7)
+            Text(hookSummaryLabel)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 
     private var hookSummaryLabel: String {
-        let names = store.hooks.filter(\.isHooked).map { info -> String in
+        let ready = store.hooks.filter { $0.isHooked && !$0.needsApproval }
+        let pending = store.hooks.filter(\.needsApproval)
+        if ready.isEmpty && pending.isEmpty { return "Setup required" }
+        if !pending.isEmpty {
+            let pendingNames = pending.map(\.name).joined(separator: ", ")
+            return "\(ready.count) hooked · \(pendingNames) pending"
+        }
+        let names = ready.map { info -> String in
             if info.id == "gemini" { return "Gemini" }
             if info.id == "claude" { return "Claude" }
             return info.name
         }
-        if names.isEmpty { return "No agents hooked" }
         return "\(names.joined(separator: " · ")) hooked"
     }
 
-    // MARK: Toolbar
+    // MARK: Native Liquid Glass Toolbar
 
-    private var toolbar: some View {
-        HStack {
-            Text(selectedTab.rawValue)
-                .font(.system(size: 15, weight: .semibold))
-
-            Spacer()
-
-            switch selectedTab {
-            case .general:
+    @ToolbarContentBuilder
+    private var detailToolbarContent: some ToolbarContent {
+        switch selectedTab {
+        case .general:
+            ToolbarItem(placement: .primaryAction) {
                 Button {
                     store.testHUD()
                 } label: {
                     Label("Test HUD", systemImage: "play.fill")
-                        .font(.system(size: 12, weight: .medium))
+                        .labelStyle(.titleAndIcon)
+                        .padding(.horizontal, 6)
                 }
-                .controlSize(.regular)
+            }
 
-            case .timing:
-                Button("Reset Defaults") {
+        case .timing:
+            ToolbarItem(placement: .primaryAction) {
+                Button {
                     store.resetDefaults()
+                } label: {
+                    Text("Reset Defaults")
+                        .padding(.horizontal, 6)
                 }
-                .controlSize(.regular)
+            }
 
-            case .agents:
-                HStack(spacing: 8) {
-                    if let msg = store.installFeedback {
-                        Text(msg)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.green)
-                    }
-                    Button("Verify Hooks") {
-                        store.refreshRuntimeData()
-                    }
-                    .controlSize(.regular)
-
-                    Button("Install CLI & Hooks") {
-                        store.installCLIAndHooks()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.regular)
+        case .agents:
+            ToolbarItemGroup(placement: .primaryAction) {
+                if let msg = store.installFeedback {
+                    Text(msg)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 6)
                 }
 
-            case .activity:
-                HStack(spacing: 10) {
-                    Picker("Filter", selection: $activityFilter) {
-                        ForEach(ActivityFilter.allCases) { f in
-                            Text(f.rawValue).tag(f)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 248)
+                Button {
+                    store.refreshRuntimeData()
+                } label: {
+                    Text("Verify Hooks")
+                        .padding(.horizontal, 6)
+                }
 
-                    Button("Clear") {
-                        store.clearLog()
+                Button {
+                    store.installCLIAndHooks()
+                } label: {
+                    Text("Install CLI & Hooks")
+                        .padding(.horizontal, 8)
+                }
+                .liquidGlassPrimaryButton()
+            }
+
+        case .activity:
+            ToolbarItem(placement: .principal) {
+                Picker("Filter", selection: $activityFilter) {
+                    ForEach(ActivityFilter.allCases) { f in
+                        Text(f.rawValue).tag(f)
                     }
-                    .controlSize(.regular)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 280)
+            }
+
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    store.clearLog()
+                } label: {
+                    Text("Clear")
+                        .padding(.horizontal, 8)
                 }
             }
         }
-        .padding(.horizontal, 22)
-        .frame(height: 48)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.45))
     }
 }
 
@@ -383,23 +515,23 @@ private struct GroupedSectionCard<Content: View>: View {
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             if let title = title {
                 Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 10)
+                    .padding(.leading, 12)
             }
             VStack(spacing: 0) {
                 content()
             }
             .background(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor))
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.68))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.075), lineWidth: 0.5)
             )
         }
     }
@@ -418,16 +550,16 @@ private struct SettingsRow<Trailing: View>: View {
                     .foregroundStyle(.primary)
                 if let subtitle = subtitle {
                     Text(subtitle)
-                        .font(.system(size: 11))
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: 10)
             trailing()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
     }
 }
 
@@ -444,12 +576,16 @@ private struct StepperControlRow: View {
             HStack(spacing: 8) {
                 Text(formatter(value))
                     .font(.system(size: 12.5, weight: .medium).monospacedDigit())
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 3)
-                    .frame(minWidth: 58)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 4)
+                    .frame(minWidth: 62)
                     .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        Capsule(style: .continuous)
                             .fill(Color.primary.opacity(0.06))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
                     )
                 Stepper("", value: $value, in: range, step: step)
                     .labelsHidden()
@@ -465,7 +601,7 @@ private struct SnoozePresetChipsEditor: View {
     private let candidatePresets = [15, 30, 45, 60, 90, 120, 180, 300]
 
     var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             ForEach(store.config.snoozePresets, id: \.self) { secs in
                 HStack(spacing: 4) {
                     Text(formatDurationShort(secs))
@@ -481,11 +617,15 @@ private struct SnoozePresetChipsEditor: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 9)
-                .frame(height: 23)
+                .padding(.horizontal, 10)
+                .frame(height: 25)
                 .background(
                     Capsule(style: .continuous)
                         .fill(Color.primary.opacity(0.06))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
                 )
             }
 
@@ -496,8 +636,8 @@ private struct SnoozePresetChipsEditor: View {
                     Text("+ Add")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 9)
-                        .frame(height: 23)
+                        .padding(.horizontal, 10)
+                        .frame(height: 25)
                         .background(
                             Capsule(style: .continuous)
                                 .fill(Color.accentColor.opacity(0.12))
@@ -505,25 +645,159 @@ private struct SnoozePresetChipsEditor: View {
                 }
                 .buttonStyle(.plain)
                 .popover(isPresented: $showAddPopover, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text("Add Snooze Preset")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(.secondary)
                         HStack(spacing: 6) {
                             ForEach(candidatePresets.filter { !store.config.snoozePresets.contains($0) }, id: \.self) { secs in
-                                Button(formatDurationShort(secs)) {
+                                Button {
                                     store.addSnoozePreset(secs)
                                     showAddPopover = false
+                                } label: {
+                                    Text(formatDurationShort(secs))
+                                        .padding(.horizontal, 4)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                                .liquidGlassSecondaryButton()
+                                .controlSize(.regular)
                             }
                         }
                     }
-                    .padding(12)
+                    .padding(14)
                 }
             }
         }
+    }
+}
+
+// MARK: - Codex Approval Helper Popover
+
+private struct CodexApprovalPopoverView: View {
+    @ObservedObject var store: SettingsStore
+    @State private var copiedFeedback = false
+
+    private var isApproved: Bool {
+        guard let codex = store.hooks.first(where: { $0.id == "codex" }) else { return false }
+        return codex.isHooked && !codex.needsApproval
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                AgentGlyphView(agentName: "Codex", isDarkSurface: false)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Approve DeskGate in Codex")
+                        .font(.system(size: 13.5, weight: .semibold))
+                    Text("One-time security confirmation")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if isApproved {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(.green)
+                    Text("Codex hooks are approved and active.")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.green.opacity(0.11))
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(alignment: .center, spacing: 8) {
+                        stepBadge("1")
+                        Text("Open Codex and run")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
+
+                        Text("/hooks")
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(Color.primary.opacity(0.09))
+                            )
+
+                        Button {
+                            store.copySlashHooksCommand()
+                            copiedFeedback = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                copiedFeedback = false
+                            }
+                        } label: {
+                            Text(copiedFeedback ? "Copied ✓" : "Copy")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(copiedFeedback ? Color.green : Color.accentColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack(alignment: .top, spacing: 8) {
+                        stepBadge("2")
+                        Text("Approve DeskGate's **PreToolUse** and **Stop** entries")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        store.openCodexCLIForApproval()
+                    } label: {
+                        Text("Open Codex CLI")
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, 6)
+                    }
+                    .liquidGlassPrimaryButton()
+                    .controlSize(.regular)
+
+                    if store.codexAppURL != nil {
+                        Button {
+                            store.openCodexApp()
+                        } label: {
+                            Text("Open Codex App")
+                                .frame(maxWidth: .infinity)
+                                .padding(.horizontal, 6)
+                        }
+                        .liquidGlassSecondaryButton()
+                        .controlSize(.regular)
+                    }
+                }
+
+                Divider()
+                    .opacity(0.5)
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                    Text("Waiting for approval — refreshes automatically")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 360)
+    }
+
+    private func stepBadge(_ num: String) -> some View {
+        Text(num)
+            .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .frame(width: 18, height: 18)
+            .background(
+                Circle()
+                    .fill(Color.primary.opacity(0.09))
+            )
     }
 }
 
@@ -531,25 +805,104 @@ private struct SnoozePresetChipsEditor: View {
 
 private struct GeneralTabView: View {
     @ObservedObject var store: SettingsStore
+    @State private var showCodexApprovalPopover = false
+
+    private var needsInitialInstall: Bool {
+        store.hooks.allSatisfy { !$0.isHooked }
+    }
+
+    private var codexNeedsApproval: Bool {
+        store.hooks.contains { $0.id == "codex" && $0.needsApproval }
+    }
 
     var body: some View {
+        // First-run onboarding card (auto-hides once hooked & approved)
+        if needsInitialInstall {
+            GroupedSectionCard {
+                HStack(spacing: 13) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.14))
+                        Image(systemName: "arrow.down.circle.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .frame(width: 38, height: 38)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Finish setup")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("Install the desk-gate CLI and connect Codex, Gemini, and Claude Code hooks")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        store.installCLIAndHooks()
+                    } label: {
+                        Text("Install CLI & Hooks")
+                            .padding(.horizontal, 6)
+                    }
+                    .liquidGlassPrimaryButton()
+                    .controlSize(.regular)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+        } else if codexNeedsApproval {
+            GroupedSectionCard {
+                HStack(spacing: 13) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color.orange.opacity(0.15))
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Color.orange)
+                    }
+                    .frame(width: 38, height: 38)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Approve DeskGate in Codex")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text("One-time Codex /hooks approval needed before DeskGate can gate Codex turns")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        showCodexApprovalPopover = true
+                    } label: {
+                        Text("Approve…")
+                            .padding(.horizontal, 6)
+                    }
+                    .liquidGlassPrimaryButton(tint: .orange)
+                    .controlSize(.regular)
+                    .popover(isPresented: $showCodexApprovalPopover, arrowEdge: .bottom) {
+                        CodexApprovalPopoverView(store: store)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+            }
+        }
+
         // Hero Master Protection Card
         GroupedSectionCard {
-            HStack(spacing: 12) {
+            HStack(spacing: 13) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.12))
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.14))
                     Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
                 }
-                .frame(width: 36, height: 36)
+                .frame(width: 38, height: 38)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Enable desktop gating")
                         .font(.system(size: 13.5, weight: .semibold))
-                    Text("Warn and wait before Codex or Gemini sends mouse or keyboard input")
-                        .font(.system(size: 11))
+                    Text("Warn and wait before Codex, Gemini, or Claude sends mouse or keyboard input")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -557,8 +910,8 @@ private struct GeneralTabView: View {
                     .toggleStyle(.switch)
                     .labelsHidden()
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
         }
 
         // Approval Section
@@ -573,7 +926,7 @@ private struct GeneralTabView: View {
                 .frame(width: 230)
             }
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             StepperControlRow(
                 title: "Countdown duration",
@@ -582,13 +935,13 @@ private struct GeneralTabView: View {
                 range: 1...60
             )
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             SettingsRow(title: "Retry-in presets") {
                 SnoozePresetChipsEditor(store: store)
             }
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             SettingsRow(
                 title: "Also gate headless background actions",
@@ -618,7 +971,7 @@ private struct GeneralTabView: View {
                 }
             }
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             SettingsRow(title: "Show active control pill") {
                 Toggle("", isOn: $store.config.showActiveIndicator)
@@ -626,7 +979,7 @@ private struct GeneralTabView: View {
                     .labelsHidden()
             }
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             SettingsRow(title: "Completion toast & sound") {
                 HStack(spacing: 10) {
@@ -673,18 +1026,18 @@ private struct PositionTileButton: View {
         Button(action: action) {
             VStack(spacing: 4) {
                 ZStack(alignment: .top) {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [Color.accentColor.opacity(0.14), Color.purple.opacity(0.08)],
+                                colors: [Color.accentColor.opacity(0.18), Color.indigo.opacity(0.10), Color.purple.opacity(0.08)],
                                 startPoint: .topLeading,
                                 endPoint: .bottomTrailing
                             )
                         )
 
-                    // Mini menu bar
+                    // Mini translucent menu bar
                     Rectangle()
-                        .fill(Color.white.opacity(0.65))
+                        .fill(Color.white.opacity(0.45))
                         .frame(height: 6)
 
                     // Indicator graphic
@@ -692,23 +1045,23 @@ private struct PositionTileButton: View {
                     case .notch, .topCenter:
                         UnevenRoundedRectangle(
                             topLeadingRadius: 0,
-                            bottomLeadingRadius: 5,
-                            bottomTrailingRadius: 5,
+                            bottomLeadingRadius: 5.5,
+                            bottomTrailingRadius: 5.5,
                             topTrailingRadius: 0
                         )
                         .fill(Color.black)
-                        .frame(width: 24, height: 10)
+                        .frame(width: 28, height: 11)
 
                     case .topRight:
                         VStack {
                             HStack {
                                 Spacer()
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                Capsule(style: .continuous)
                                     .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.32))
-                                    .frame(width: 18, height: 8)
+                                    .frame(width: 20, height: 8)
                             }
                             .padding(.top, 10)
-                            .padding(.trailing, 4)
+                            .padding(.trailing, 5)
                             Spacer()
                         }
 
@@ -717,32 +1070,32 @@ private struct PositionTileButton: View {
                             Spacer()
                             HStack {
                                 Spacer()
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                Capsule(style: .continuous)
                                     .fill(isSelected ? Color.accentColor : Color.primary.opacity(0.32))
-                                    .frame(width: 18, height: 8)
+                                    .frame(width: 20, height: 8)
                             }
-                            .padding(.bottom, 4)
-                            .padding(.trailing, 4)
+                            .padding(.bottom, 5)
+                            .padding(.trailing, 5)
                         }
                     }
                 }
-                .frame(width: 64, height: 40)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .frame(width: 72, height: 44)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(
-                            isSelected ? Color.accentColor : Color.primary.opacity(0.14),
-                            lineWidth: isSelected ? 1.6 : 0.8
+                            isSelected ? Color.accentColor : Color.primary.opacity(0.12),
+                            lineWidth: isSelected ? 1.8 : 0.6
                         )
                 )
-                .shadow(color: isSelected ? Color.accentColor.opacity(0.18) : .clear, radius: 3)
+                .shadow(color: isSelected ? Color.accentColor.opacity(0.20) : .clear, radius: 4, y: 1)
 
                 Text(position.displayName)
-                    .font(.system(size: 10.5, weight: isSelected ? .semibold : .regular))
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
                     .foregroundStyle(isSelected ? Color.accentColor : .secondary)
                     .lineLimit(1)
             }
-            .frame(width: 74)
+            .frame(width: 88)
         }
         .buttonStyle(.plain)
     }
@@ -762,7 +1115,7 @@ private struct TimingTabView: View {
                 range: 1...60
             )
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             StepperControlRow(
                 title: "Ask Every Time timeout",
@@ -772,7 +1125,7 @@ private struct TimingTabView: View {
                 step: 10
             )
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             StepperControlRow(
                 title: "Active lease idle expiry",
@@ -791,7 +1144,7 @@ private struct TimingTabView: View {
                 SnoozePresetChipsEditor(store: store)
             }
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             StepperControlRow(
                 title: "Maximum total snooze wait",
@@ -810,7 +1163,7 @@ private struct TimingTabView: View {
                     .labelsHidden()
             }
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             SettingsRow(title: "Request alert sound") {
                 HStack(spacing: 7) {
@@ -826,14 +1179,15 @@ private struct TimingTabView: View {
                         store.playSound(store.config.requestSound)
                     } label: {
                         Image(systemName: "speaker.wave.2.fill")
-                            .font(.system(size: 11))
+                            .font(.system(size: 11.5))
+                            .padding(.horizontal, 3)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .liquidGlassSecondaryButton()
+                    .controlSize(.regular)
                 }
             }
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             SettingsRow(title: "Completion chime") {
                 HStack(spacing: 7) {
@@ -849,10 +1203,11 @@ private struct TimingTabView: View {
                         store.playSound(store.config.doneSound)
                     } label: {
                         Image(systemName: "speaker.wave.2.fill")
-                            .font(.system(size: 11))
+                            .font(.system(size: 11.5))
+                            .padding(.horizontal, 3)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .liquidGlassSecondaryButton()
+                    .controlSize(.regular)
                 }
             }
         }
@@ -879,6 +1234,7 @@ private struct TimingTabView: View {
 
 private struct AgentsTabView: View {
     @ObservedObject var store: SettingsStore
+    @State private var showCodexApprovalPopover = false
 
     private let readOnlyTags = ["snapshot", "list-windows", "screenshot", "find", "get", "is", "status"]
 
@@ -886,45 +1242,65 @@ private struct AgentsTabView: View {
         GroupedSectionCard(title: "Connected agents") {
             ForEach(Array(store.hooks.enumerated()), id: \.element.id) { idx, hook in
                 if idx > 0 {
-                    Divider().padding(.leading, 14)
+                    Divider().padding(.leading, 16)
                 }
                 HStack(spacing: 11) {
                     AgentGlyphView(agentName: hook.name, isDarkSurface: false)
 
+                    let shortPath = hook.configPath.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
                     VStack(alignment: .leading, spacing: 2) {
                         Text(hook.name)
                             .font(.system(size: 13, weight: .semibold))
-                        Text("\(hook.subtitle) · \(hook.configPath.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~"))")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+                        Text(hook.needsApproval ? "Needs one-time /hooks approval · \(shortPath)" : "\(hook.subtitle) · \(shortPath)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(hook.needsApproval ? Color.orange : Color.secondary)
                             .lineLimit(1)
                     }
 
                     Spacer()
 
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(hook.isHooked ? Color.green : Color.orange)
-                            .frame(width: 6, height: 6)
-                        Text(hook.isHooked ? "Hooked" : "Not set")
-                            .font(.system(size: 11, weight: .semibold))
+                    if hook.needsApproval {
+                        Button {
+                            showCodexApprovalPopover = true
+                        } label: {
+                            Text("Approve…")
+                                .padding(.horizontal, 6)
+                        }
+                        .liquidGlassPrimaryButton(tint: .orange)
+                        .controlSize(.regular)
+                        .popover(isPresented: $showCodexApprovalPopover, arrowEdge: .bottom) {
+                            CodexApprovalPopoverView(store: store)
+                        }
+                    } else {
+                        let statusColor: Color = hook.isHooked ? Color.green : Color.orange
+                        let statusText: String = hook.isHooked ? "Hooked" : "Not set"
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(statusColor)
+                                .frame(width: 6, height: 6)
+                            Text(statusText)
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .foregroundStyle(statusColor)
+                        .padding(.horizontal, 10)
+                        .frame(height: 24)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(statusColor.opacity(0.12))
+                        )
                     }
-                    .foregroundStyle(hook.isHooked ? Color.green : Color.orange)
-                    .padding(.horizontal, 9)
-                    .frame(height: 22)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill((hook.isHooked ? Color.green : Color.orange).opacity(0.12))
-                    )
 
-                    Button("Inspect") {
+                    Button {
                         store.revealPath(hook.configPath)
+                    } label: {
+                        Text("Inspect")
+                            .padding(.horizontal, 5)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .liquidGlassSecondaryButton()
+                    .controlSize(.regular)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
         }
 
@@ -948,14 +1324,14 @@ private struct AgentsTabView: View {
             } else {
                 ForEach(Array(store.activeLeases.enumerated()), id: \.element.sessionId) { idx, lease in
                     if idx > 0 {
-                        Divider().padding(.leading, 14)
+                        Divider().padding(.leading, 16)
                     }
                     let age = max(0, Int(Date().timeIntervalSince1970 - lease.grantedAt))
                     HStack(spacing: 10) {
                         ZStack {
                             Circle()
                                 .fill(Color.accentColor.opacity(0.12))
-                            Image(systemName: "cursorarrow.fill")
+                            Image(systemName: "cursorarrow.click")
                                 .font(.system(size: 11))
                                 .foregroundStyle(Color.accentColor)
                         }
@@ -992,7 +1368,7 @@ private struct AgentsTabView: View {
                     .labelsHidden()
             }
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             SettingsRow(
                 title: "Allow headless background actions silently",
@@ -1006,7 +1382,7 @@ private struct AgentsTabView: View {
                 .labelsHidden()
             }
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("Silent headless commands (no cursor/focus steal)")
@@ -1018,20 +1394,20 @@ private struct AgentsTabView: View {
                         Text(tag)
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
                             .background(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                Capsule(style: .continuous)
                                     .fill(Color.primary.opacity(0.06))
                             )
                     }
                     Spacer()
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
 
-            Divider().padding(.leading, 14)
+            Divider().padding(.leading, 16)
 
             SettingsRow(
                 title: "Always gate physical cursor & focus actions",
@@ -1096,7 +1472,7 @@ private struct ActivityTabView: View {
             } else {
                 ForEach(Array(filteredEntries.prefix(40).enumerated()), id: \.element.id) { idx, entry in
                     if idx > 0 {
-                        Divider().padding(.leading, 14)
+                        Divider().padding(.leading, 16)
                     }
                     HStack(spacing: 11) {
                         Text(entry.timeString)
@@ -1155,7 +1531,7 @@ private struct ActivityTabView: View {
     private func symbolName(for cat: ActivityCategory) -> String {
         switch cat {
         case .released: return "checkmark.circle.fill"
-        case .allowed: return "cursorarrow.fill"
+        case .allowed: return "cursorarrow.click"
         case .snoozed: return "pause.circle"
         case .stopped: return "hand.raised.fill"
         case .denied: return "xmark.circle"

@@ -33,9 +33,17 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp -f "$REPO_DIR/.build/release/desk-gate" "$APP_DIR/Contents/MacOS/desk-gate"
 chmod +x "$APP_DIR/Contents/MacOS/desk-gate"
+# Stamp the active macOS SDK version into LC_BUILD_VERSION (keeping minos 14.0)
+# so macOS 26+ enables native Liquid Glass window chrome instead of legacy compatibility mode.
+SDK_VER="$(xcrun --show-sdk-version 2>/dev/null || true)"
+if [ -n "$SDK_VER" ] && command -v vtool >/dev/null 2>&1; then
+  vtool -set-build-version macos 14.0 "$SDK_VER" -replace \
+    -output "$APP_DIR/Contents/MacOS/desk-gate" \
+    "$APP_DIR/Contents/MacOS/desk-gate"
+fi
 cp -f "$TMP_DIR/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" << PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">

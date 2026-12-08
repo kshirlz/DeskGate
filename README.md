@@ -1,21 +1,44 @@
 # DeskGate (`desk-gate` + `DeskGate.app`)
 
-A native macOS Dynamic Notch desktop-control gatekeeper for **Codex** (Codex Computer Use + `agent-desktop`), **Gemini / Antigravity** (`agent-desktop` + desktop MCP tools), and **Claude Code** (`Bash` `agent-desktop` + MCP tools).
+A native macOS **Dynamic Notch** desktop-control gatekeeper and multi-agent arbiter for **Codex** (Computer Use + `agent-desktop`), **Gemini / Antigravity** (`agent-desktop` + desktop MCP tools), and **Claude Code** (`Bash` `agent-desktop` + MCP tools).
 
-## Architecture
+## Why DeskGate?
 
-- **Frontend UI (`/Applications/DeskGate.app`)**: Standard macOS SwiftUI Settings app in `/Applications` and Spotlight. Quitting it (`⌘Q`) removes it from the Dock with zero idle background process.
-- **CLI & Hook Backend (`~/.local/bin/desk-gate`)**: Symlinked to `DeskGate.app/Contents/MacOS/desk-gate`. Lifecycle hooks invoke it on demand so desktop protection stays active even when the Settings app is closed.
+When AI coding agents take over your mouse and keyboard, they normally do it with zero warning — interrupting whatever you're typing or colliding with another agent. DeskGate sits in front of desktop tool calls via native lifecycle hooks:
 
-## Build & Install
+- **Hardware-fused Dynamic Notch HUD (never steals keyboard focus)**:
+  - Fuses into your MacBook hardware notch with concave shoulder fillets and symmetric left/right wings so zero text ever hides behind the camera cutout.
+  - Automatically falls back to a sleek floating black island `8px` below the menu bar on external non-notch displays (or choose corner Liquid Glass in Settings).
+- **Focus-only gating by default**:
+  - Silent headless `agent-desktop` Accessibility queries (`snapshot`, headless `click`, `set-value`, etc.) pass invisibly without interrupting you.
+  - Physical cursor/focus takeover (**Codex Computer Use**, `agent-desktop --headed`, `launch --activate`, `focus-window`, `mouse-*`, `drag`, `hover`) drops the Dynamic Notch automatically.
+- **Configurable Countdown, Ask Every Time & Waiting Timer (`+30s` / `+1m` / `+5m`)**:
+  - Default **10s Auto-Countdown** with a circular ring so you can lift your hands, or tap **Allow**, **Deny**, or **+30s / +1m / +5m**.
+  - Waiting collapses to compact notch wings (`Gemini waiting · 4m 59s  [+30s] [Allow] [×]`) and re-expands cleanly into a fresh countdown before acting.
+- **Exclusive Single-Agent Headed Coordination**:
+  - Guarantees strictly **one agent** can hold headed desktop control at a time.
+  - If a second agent requests headed control while another agent holds an active lease, it queues politely until the active turn finishes — and manual handoffs atomically revoke the previous lease so agents never fight over your mouse.
+- **Active Control Ear + Handback Confirmation**:
+  - Compact notch ear (`Codex active  [Stop]`) while an agent holds a turn lease, followed by a subtle chime and handback flash (`Codex finished · Desktop is yours`) on turn completion.
+- **Zero-Idle-Daemon Architecture**:
+  - **`DeskGate.app`** is a normal 4-tab macOS SwiftUI Settings app (`General`, `Timing & Snooze`, `Agents & Hooks`, `Activity Log`). Closing/quitting it removes it from the Dock completely — while lifecycle hooks keep protecting your desktop in the background on demand.
 
+## Install
+
+### Option 1: Download `DeskGate.app` (macOS 14+)
+1. Download the latest `DeskGate.dmg` (or `.zip`) from **GitHub Releases** and drag **DeskGate** into `/Applications`.
+2. Open **DeskGate**, go to **Agents & Hooks**, and click **Install CLI & Hooks** (symlinks `~/.local/bin/desk-gate` and wires hooks for Codex, Gemini / Antigravity, and Claude Code).
+
+### Option 2: Build from Source (Swift 6 / macOS 14+)
 ```bash
+git clone https://github.com/kshirlz/DeskGate.git
+cd DeskGate
 ./scripts/build-app.sh
 desk-gate install-hooks --agent all
 desk-gate doctor
 ```
 
-## UI Inspection & Testing Flows
+## CLI & UI Inspection Flows
 
 ```bash
 # Open Settings (optionally jump straight to a tab)
@@ -23,14 +46,14 @@ desk-gate settings
 desk-gate settings --tab timing      # general | timing | agents | activity
 
 # Non-destructive HUD state previews (never mutates config.json or active leases)
+desk-gate preview tour               # Cycles through every HUD state automatically
 desk-gate preview prompt --agent Codex
 desk-gate preview manual --agent Gemini
 desk-gate preview conflict --agent Gemini
-desk-gate preview snooze --agent Codex
+desk-gate preview snooze --agent Gemini
 desk-gate preview active --agent Codex --duration 4
 desk-gate preview done --agent Codex
 desk-gate preview stopped --agent Codex
-desk-gate preview tour               # Cycles through every HUD state automatically
 
 # Override placement for testing without changing config
 desk-gate preview prompt --position top-right
@@ -38,61 +61,44 @@ desk-gate preview active --position notch --duration 3 --silent
 
 # Full interactive live demo (Request -> Active Ear -> Done Flash)
 desk-gate test --agent Codex
-```
 
-## What it does
-
-- **Never steals keyboard focus** from what you're typing (uses a non-activating floating macOS glass HUD).
-- **Configurable Auto-Countdown or Manual Approval**:
-  - `countdown` (default, 5s): counts down with a progress bar so you can lift your hands, or hit **Deny** / **Retry in…**.
-  - `manual`: waits for an explicit **Allow Now**, **Retry in…**, or **Deny** click (denies cleanly on timeout).
-- **"Retry in…" Snooze (30s / 1m / 2m)**:
-  - Collapses to a compact corner pill (`Codex paused · 28s [+30s] [Allow] [Deny]`) while you finish your email.
-  - When the snooze ends, it expands back into a fresh countdown/prompt so it never ambushes you.
-- **Smart per-turn lease + read-only pass-through**:
-  - Read-only `agent-desktop` queries (`snapshot`, `list-windows`, `screenshot`, `find`, `get`, `is`, `status`) pass silently by default (`gateReadOnly: false`).
-  - Once approved, subsequent desktop commands in the same agent turn run without re-prompting while showing a compact `● Agent has control [Revoke]` floating pill.
-  - Clicking **Revoke** immediately blocks the next desktop action.
-- **Automatic "Done" notification**:
-  - When the agent's turn finishes (`Stop` hook), DeskGate clears the active pill, plays a subtle chime, and shows a brief toast: `✓ Codex is done — desktop is yours`.
-
-## Usage
-
-```bash
-# Open visual settings window
-desk-gate settings
-
-# Try a live interactive HUD demo
-desk-gate test --agent Codex
-
-# Inspect or update config from CLI
+# Diagnostics, status & CLI configuration
+desk-gate doctor
 desk-gate status
 desk-gate config
-desk-gate config set mode manual            # or 'countdown'
-desk-gate config set countdownSeconds 8     # 1-60 seconds
-desk-gate config set snoozePresets 30,60,120
-desk-gate config set gateReadOnly false
+desk-gate config set mode manual            # 'countdown' (default) or 'manual'
+desk-gate config set countdownSeconds 10    # 1-60 seconds
+desk-gate config set snoozePresets 30,60,300
+desk-gate config set exclusiveControl true  # single-agent headed lock
+desk-gate config set gateHeadless false     # only prompt on cursor/focus takeover
 desk-gate config set position notch         # notch (default) | top-right | bottom-right
 desk-gate config set enabled false          # temporarily bypass gating
 
-# Emergency manual revoke / release
+# Emergency manual stop / release
 desk-gate revoke
 desk-gate release
 ```
 
-## Config & Hook Files
+## Packaging a Signed Release (Maintainers)
 
-- Binary: `/Users/kyleshirley/.local/bin/desk-gate`
-- Config: `/Users/kyleshirley/.config/desk-gate/config.json`
-- Event log: `/Users/kyleshirley/.config/desk-gate/events.log`
-- Gemini / Antigravity hooks: `/Users/kyleshirley/.gemini/config/hooks.json`
-- Codex hooks: `/Users/kyleshirley/.codex/hooks.json` (run `/hooks` once in Codex to trust the hook)
-
-## Proposed Global Rule Snippet (`~/.codex/AGENTS.md` / `~/.gemini/GEMINI.md`)
-
-```markdown
-## Desktop Control (DeskGate)
-- Desktop automation (`agent-desktop` and `computer_use`) is gated by `desk-gate`, which warns the user before control begins and notifies them when the turn finishes.
-- Prefer read-only inspection (`agent-desktop snapshot`, `list-windows`, `screenshot`) before mutating UI actions, and batch desktop actions in a single turn so the user is only prompted once.
-- If a desktop tool call is denied or revoked by `desk-gate`, stop attempting desktop control immediately, tell the user what you need to do on screen, and wait for their confirmation before retrying.
+```bash
+chmod +x scripts/release.sh
+VERSION=1.0.0 \
+SIGNING_IDENTITY="Developer ID Application: Your Team (TEAMID)" \
+NOTARY_PROFILE="your-notarytool-profile" \
+  ./scripts/release.sh
 ```
+
+## Files & Hook Locations
+
+- App bundle: `/Applications/DeskGate.app`
+- CLI symlink: `~/.local/bin/desk-gate` → `/Applications/DeskGate.app/Contents/MacOS/desk-gate`
+- Config: `~/.config/desk-gate/config.json`
+- Event log: `~/.config/desk-gate/events.log`
+- Codex hooks: `~/.codex/hooks.json`
+- Gemini / Antigravity hooks: `~/.gemini/config/hooks.json` *(auto-linked into T3 Code Antigravity profile dirs)*
+- Claude Code hooks: `~/.claude/settings.json`
+
+## License
+
+MIT — see [LICENSE](LICENSE).

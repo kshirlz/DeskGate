@@ -80,6 +80,13 @@ struct DeskGateConfig: Codable, Equatable {
     /// HUD style & placement on the active display. Defaults to Dynamic Notch.
     var position: HUDPosition = .notch
 
+    /// Enforce that strictly one agent can hold headed desktop control at a time.
+    /// Other agents politely queue until the active lease finishes, and handoffs revoke prior leases.
+    var exclusiveControl: Bool = true
+
+    /// Max seconds a second agent waits quietly in queue before prompting the user for manual handoff.
+    var queueWaitSeconds: Int = 60
+
     /// Master switch to temporarily bypass gating without editing hooks.
     var enabled: Bool = true
 
@@ -101,6 +108,8 @@ struct DeskGateConfig: Codable, Equatable {
         requestSound = try c.decodeIfPresent(String.self, forKey: .requestSound) ?? "Ping"
         doneSound = try c.decodeIfPresent(String.self, forKey: .doneSound) ?? "Glass"
         position = try c.decodeIfPresent(HUDPosition.self, forKey: .position) ?? .notch
+        exclusiveControl = try c.decodeIfPresent(Bool.self, forKey: .exclusiveControl) ?? true
+        queueWaitSeconds = try c.decodeIfPresent(Int.self, forKey: .queueWaitSeconds) ?? 60
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     }
 
@@ -158,6 +167,7 @@ struct DeskGateConfig: Codable, Equatable {
         copy.manualTimeoutSeconds = max(10, min(300, copy.manualTimeoutSeconds))
         copy.maxSnoozeTotalSeconds = max(30, min(540, copy.maxSnoozeTotalSeconds))
         copy.leaseIdleTimeoutSeconds = max(15, min(600, copy.leaseIdleTimeoutSeconds))
+        copy.queueWaitSeconds = max(0, min(300, copy.queueWaitSeconds))
         if copy.snoozePresets.isEmpty {
             copy.snoozePresets = [30, 60, 300]
         } else {
@@ -247,6 +257,16 @@ struct DeskGateConfig: Codable, Equatable {
                 return .failure(.invalidValue("position must be notch, top-right, top-center, or bottom-right"))
             }
             position = pos
+        case "exclusiveControl", "exclusive":
+            guard let b = parseBool(value) else {
+                return .failure(.invalidValue("exclusiveControl must be true or false"))
+            }
+            exclusiveControl = b
+        case "queueWaitSeconds", "queueWait":
+            guard let n = Int(value), n >= 0, n <= 300 else {
+                return .failure(.invalidValue("queueWaitSeconds must be between 0 and 300"))
+            }
+            queueWaitSeconds = n
         case "enabled":
             guard let b = parseBool(value) else {
                 return .failure(.invalidValue("enabled must be true or false"))
@@ -469,6 +489,19 @@ enum ActivityLogStore {
                 subtitle: reason,
                 badge: "Denied",
                 category: .denied,
+                rawLine: raw
+            )
+        }
+        if body.hasPrefix("QUEUE") {
+            let waitingFor = extractField("waitingFor", from: body) ?? "another agent"
+            return ActivityLogEntry(
+                id: id,
+                timestamp: date,
+                timeString: timeStr,
+                title: "\(agent) queued behind \(waitingFor)",
+                subtitle: "Waiting for single-agent desktop lock to clear",
+                badge: "Queued",
+                category: .snoozed,
                 rawLine: raw
             )
         }
@@ -702,6 +735,28 @@ enum HookInspector {
         } catch {
             return false
         }
+    }
+
+    /// Ensures `~/.local/bin/desk-gate` points to the current executable (e.g. inside DeskGate.app)
+    /// and installs DeskGate hooks for Codex, Gemini / Antigravity, and Claude Code.
+    static func installCLIAndHooks() -> String {
+        let fm = FileManager.default
+        let binDir = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin", isDirectory: true)
+        let cliLink = binDir.appendingPathComponent("desk-gate")
+        try? fm.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        if let exePath = Bundle.main.executablePath, !exePath.isEmpty {
+            let resolvedExe = URL(fileURLWithPath: exePath).resolvingSymlinksInPath()
+            let currentDest = (try? fm.destinationOfSymbolicLink(atPath: cliLink.path))
+            if currentDest != resolvedExe.path && cliLink.path != resolvedExe.path {
+                try? fm.removeItem(at: cliLink)
+                try? fm.createSymbolicLink(at: cliLink, withDestinationURL: resolvedExe)
+            }
+        }
+
+        let results = installHooks(targets: ["codex", "gemini", "claude"], binaryPath: cliLink.path)
+        let okCount = results.filter { $0.contains("installed") }.count
+        return "Installed CLI & hooks (\(okCount)/3 agents)"
     }
 
     static let globalAgentRuleSnippet = """

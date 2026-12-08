@@ -115,7 +115,23 @@ enum HookProtocol {
             return .allow
         }
 
-        let otherActive = LeaseManager.activeLeases().first(where: { $0.sessionId != sessionId })
+        var promptConfig = freshConfig
+        let otherActive: DesktopLease?
+        if freshConfig.exclusiveControl && !forcePrompt {
+            otherActive = LeaseManager.waitForExclusiveTurn(
+                sessionId: sessionId,
+                agentName: agentName,
+                maxWaitSeconds: freshConfig.queueWaitSeconds
+            )
+            // Never auto-steal headed control while another agent still holds an active lease;
+            // require explicit Allow (which revokes the previous lease atomically) or Deny.
+            if otherActive != nil {
+                promptConfig.mode = .manual
+            }
+        } else {
+            otherActive = LeaseManager.activeLeases().first(where: { $0.sessionId != sessionId })
+        }
+
         let conflictNote = otherActive.map { "\($0.agentName) currently holds desktop control" }
 
         let decision = HUDRunner.promptForControl(
@@ -123,7 +139,7 @@ enum HookProtocol {
             toolLabel: toolLabel,
             actionSummary: actionSummary,
             conflictNote: conflictNote,
-            config: freshConfig
+            config: promptConfig
         )
 
         switch decision {

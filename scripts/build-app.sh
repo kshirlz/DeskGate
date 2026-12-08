@@ -3,8 +3,11 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="DeskGate"
-APP_DIR="/Applications/${APP_NAME}.app"
+APP_DIR="${APP_DIR:-/Applications/${APP_NAME}.app}"
 CLI_LINK="${HOME}/.local/bin/desk-gate"
+SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
+BUNDLE_ID="${BUNDLE_ID:-pizza.frozen.DeskGate}"
+VERSION="${VERSION:-1.0.0}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -46,7 +49,7 @@ cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
-    <string>com.kyleshirley.DeskGate</string>
+    <string>${BUNDLE_ID}</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -54,7 +57,7 @@ cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
@@ -67,10 +70,16 @@ cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+if [ "$SIGNING_IDENTITY" = "-" ]; then
+  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+else
+  codesign --force --deep --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$APP_DIR"
+fi
 
-echo "4/4 Linking CLI -> ${CLI_LINK}..."
-mkdir -p "$(dirname "$CLI_LINK")"
-ln -sf "$APP_DIR/Contents/MacOS/desk-gate" "$CLI_LINK"
+if [ "${SKIP_CLI_LINK:-0}" != "1" ]; then
+  echo "4/4 Linking CLI -> ${CLI_LINK}..."
+  mkdir -p "$(dirname "$CLI_LINK")"
+  ln -sf "$APP_DIR/Contents/MacOS/desk-gate" "$CLI_LINK"
+fi
 
 echo "Installed ${APP_DIR} and linked ${CLI_LINK}"

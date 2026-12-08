@@ -122,6 +122,10 @@ enum LeaseManager {
     }
 
     static func grantLease(sessionId: String, agentName: String, reason: String, config: DeskGateConfig) -> DesktopLease {
+        // Strict single-agent coordination: ensure no other agent retains headed desktop control.
+        if config.exclusiveControl {
+            revokeOtherLeases(except: sessionId)
+        }
         let now = Date().timeIntervalSince1970
         var lease = DesktopLease(
             sessionId: sessionId,
@@ -142,6 +146,34 @@ enum LeaseManager {
         }
         appendEventLog("GRANT session=\(sessionId) agent=\(agentName) reason=\(reason)")
         return lease
+    }
+
+    /// Politely waits while another agent session holds an active headed desktop lease,
+    /// returning nil once the desktop is free, or the still-active conflicting lease if `maxWaitSeconds` elapses.
+    static func waitForExclusiveTurn(sessionId: String, agentName: String, maxWaitSeconds: Int) -> DesktopLease? {
+        guard let initialOther = activeLeases().first(where: { $0.sessionId != sessionId }) else {
+            return nil
+        }
+        guard maxWaitSeconds > 0 else {
+            return initialOther
+        }
+        appendEventLog("QUEUE session=\(sessionId) agent=\(agentName) waitingFor=\(initialOther.agentName)")
+        let deadline = Date().addingTimeInterval(TimeInterval(maxWaitSeconds))
+        while Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.4)
+            guard let stillActive = activeLeases().first(where: { $0.sessionId != sessionId }) else {
+                return nil
+            }
+            // Keep looping while stillActive holds the desktop
+            _ = stillActive
+        }
+        return activeLeases().first(where: { $0.sessionId != sessionId })
+    }
+
+    static func revokeOtherLeases(except sessionId: String) {
+        for lease in activeLeases() where lease.sessionId != sessionId {
+            revokeLease(sessionId: lease.sessionId)
+        }
     }
 
     /// Releases a session's lease cleanly (called on Stop hook or `desk-gate release`).

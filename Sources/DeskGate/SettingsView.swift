@@ -47,6 +47,7 @@ final class SettingsStore: ObservableObject {
     @Published var logEntries: [ActivityLogEntry] = []
     @Published var logFileSize: String = ""
     @Published var copiedRuleFeedback: Bool = false
+    @Published var installFeedback: String? = nil
 
     private var isSyncing = false
     private var refreshTimer: Timer?
@@ -146,6 +147,15 @@ final class SettingsStore: ObservableObject {
         copiedRuleFeedback = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             self?.copiedRuleFeedback = false
+        }
+    }
+
+    func installCLIAndHooks() {
+        let msg = HookInspector.installCLIAndHooks()
+        refreshRuntimeData()
+        installFeedback = msg
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            self?.installFeedback = nil
         }
     }
 }
@@ -324,10 +334,23 @@ struct DeskGateSettingsView: View {
                 .controlSize(.regular)
 
             case .agents:
-                Button("Verify Hooks") {
-                    store.refreshRuntimeData()
+                HStack(spacing: 8) {
+                    if let msg = store.installFeedback {
+                        Text(msg)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.green)
+                    }
+                    Button("Verify Hooks") {
+                        store.refreshRuntimeData()
+                    }
+                    .controlSize(.regular)
+
+                    Button("Install CLI & Hooks") {
+                        store.installCLIAndHooks()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
                 }
-                .controlSize(.regular)
 
             case .activity:
                 HStack(spacing: 10) {
@@ -959,7 +982,18 @@ private struct AgentsTabView: View {
             }
         }
 
-        GroupedSectionCard(title: "Tool classification") {
+        GroupedSectionCard(title: "Tool classification & coordination") {
+            SettingsRow(
+                title: "Exclusive single-agent headed control",
+                subtitle: "Queues other agents until the active agent finishes; handoffs revoke prior leases"
+            ) {
+                Toggle("", isOn: $store.config.exclusiveControl)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+
+            Divider().padding(.leading, 14)
+
             SettingsRow(
                 title: "Allow headless background actions silently",
                 subtitle: "Only prompt when an agent takes mouse/window focus (--headed or Computer Use)"

@@ -412,7 +412,7 @@ private final class RequestHUDController: NSObject {
                 let totalW = notchW + 16 + (NotchWingMetrics.snoozeEarWidth * 2) + 24
                 return NSSize(width: totalW, height: max(38, notchH + 4))
             case .floatingIsland, .cornerGlass:
-                return NSSize(width: 332, height: 40)
+                return NSSize(width: 376, height: 40)
             }
         }
     }

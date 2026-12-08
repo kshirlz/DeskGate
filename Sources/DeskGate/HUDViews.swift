@@ -373,7 +373,7 @@ private struct SymmetricNotchWings<Left: View, Right: View>: View {
 }
 
 enum NotchWingMetrics {
-    static let snoozeEarWidth: CGFloat = 176
+    static let snoozeEarWidth: CGFloat = 198
     static let activeEarWidth: CGFloat = 128
     static let toastEarWidth: CGFloat = 148
 }
@@ -573,13 +573,13 @@ struct RequestHUDView: View {
     @ViewBuilder
     private var snoozedContainer: some View {
         let isBlack = model.surfaceStyle.isBlackIsland
-        let defaultBump = model.config.snoozePresets.first ?? 30
+        let defaultBump = model.config.snoozePresets.min() ?? 30
 
         let leftWing = HStack(spacing: 7) {
-            Image(systemName: "pause.circle")
+            Image(systemName: "timer")
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Color.orange)
-            Text("\(model.agentName) · \(formatDurationShort(model.displaySeconds))")
+            Text("\(model.agentName) waiting · \(formatDurationShort(model.displaySeconds))")
                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                 .foregroundStyle(isBlack ? Color(white: 0.96) : Color.primary)
                 .fixedSize()

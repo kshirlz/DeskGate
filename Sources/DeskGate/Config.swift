@@ -44,13 +44,13 @@ struct DeskGateConfig: Codable, Equatable {
     var mode: GateMode = .countdown
 
     /// Seconds before auto-approval in countdown mode (also used when a snooze finishes).
-    var countdownSeconds: Int = 5
+    var countdownSeconds: Int = 10
 
     /// Timeout in seconds when waiting in manual mode (denies cleanly on timeout).
     var manualTimeoutSeconds: Int = 90
 
-    /// Snooze quick-button presets in seconds (e.g. [30, 60, 120]).
-    var snoozePresets: [Int] = [30, 60, 120]
+    /// Snooze quick-button presets in seconds (e.g. [30, 60, 300]).
+    var snoozePresets: [Int] = [30, 60, 300]
 
     /// Max total time (seconds) a single request can stay snoozed before politely denying.
     var maxSnoozeTotalSeconds: Int = 480
@@ -88,9 +88,9 @@ struct DeskGateConfig: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         mode = try c.decodeIfPresent(GateMode.self, forKey: .mode) ?? .countdown
-        countdownSeconds = try c.decodeIfPresent(Int.self, forKey: .countdownSeconds) ?? 5
+        countdownSeconds = try c.decodeIfPresent(Int.self, forKey: .countdownSeconds) ?? 10
         manualTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .manualTimeoutSeconds) ?? 90
-        snoozePresets = try c.decodeIfPresent([Int].self, forKey: .snoozePresets) ?? [30, 60, 120]
+        snoozePresets = try c.decodeIfPresent([Int].self, forKey: .snoozePresets) ?? [30, 60, 300]
         maxSnoozeTotalSeconds = try c.decodeIfPresent(Int.self, forKey: .maxSnoozeTotalSeconds) ?? 480
         leaseIdleTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .leaseIdleTimeoutSeconds) ?? 90
         gateHeadless = try c.decodeIfPresent(Bool.self, forKey: .gateHeadless) ?? false
@@ -159,7 +159,7 @@ struct DeskGateConfig: Codable, Equatable {
         copy.maxSnoozeTotalSeconds = max(30, min(540, copy.maxSnoozeTotalSeconds))
         copy.leaseIdleTimeoutSeconds = max(15, min(600, copy.leaseIdleTimeoutSeconds))
         if copy.snoozePresets.isEmpty {
-            copy.snoozePresets = [30, 60, 120]
+            copy.snoozePresets = [30, 60, 300]
         } else {
             copy.snoozePresets = Array(copy.snoozePresets.map { max(5, min(300, $0)) }.prefix(4))
         }

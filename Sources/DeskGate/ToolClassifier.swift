@@ -9,6 +9,22 @@ struct ToolClassification {
 }
 
 enum ToolClassifier {
+    /// agent-desktop subcommands that physically move the cursor, steal OS focus,
+    /// or always require foreground interaction even if `--headed` was omitted.
+    static let focusStealingAgentDesktopSubcommands: Set<String> = [
+        "focus-window",
+        "double-click",
+        "triple-click",
+        "hover",
+        "drag",
+        "mouse-move",
+        "mouse-click",
+        "mouse-down",
+        "mouse-up",
+        "mouse-wheel",
+        "open-system-surface"
+    ]
+
     /// agent-desktop subcommands that only inspect UI state without stealing focus or sending input.
     static let readOnlyAgentDesktopSubcommands: Set<String> = [
         "snapshot",
@@ -64,9 +80,13 @@ enum ToolClassifier {
         if isAgentDesktopMCPTool(lowerName) {
             let subcommand = extractAgentDesktopMCPSubcommand(lowerName)
             let headed = (args["headed"] as? Bool) == true
+            let activate = (args["activate"] as? Bool) == true
             let readOnly = !headed && readOnlyAgentDesktopSubcommands.contains(subcommand)
-            let shouldGate = !readOnly || config.gateReadOnly
-            let summary = "agent-desktop \(subcommand)" + (headed ? " --headed" : "")
+            let takesFocus = headed
+                || (subcommand == "launch" && activate)
+                || focusStealingAgentDesktopSubcommands.contains(subcommand)
+            let shouldGate = takesFocus || (!readOnly && config.gateHeadless) || (readOnly && config.gateReadOnly)
+            let summary = "agent-desktop" + (headed ? " --headed" : "") + " \(subcommand)"
             return ToolClassification(
                 shouldGate: shouldGate,
                 isDesktopTool: true,
@@ -203,8 +223,9 @@ enum ToolClassifier {
             foundAny = true
             let rest = Array(tokens.dropFirst(idx + 1))
 
-            // Determine if --headed is passed anywhere or what subcommand is called
+            // Determine if --headed / --activate is passed or if subcommand steals focus/cursor
             let hasHeaded = rest.contains("--headed")
+            let hasActivate = rest.contains("--activate")
             let subcommand = firstNonFlagSubcommand(in: rest)
 
             // Pure help/version flags never need gating
@@ -221,8 +242,13 @@ enum ToolClassifier {
                 isReadOnly = true
             }
 
+            let takesFocus = hasHeaded
+                || (subcommand == "launch" && hasActivate)
+                || (subcommand.map { focusStealingAgentDesktopSubcommands.contains($0) } ?? false)
+
             let summary = buildAgentDesktopSummary(subcommand: subcommand ?? "command", rest: rest)
-            if !isReadOnly || config.gateReadOnly {
+            let shouldGateSegment = takesFocus || (!isReadOnly && config.gateHeadless) || (isReadOnly && config.gateReadOnly)
+            if shouldGateSegment {
                 needsGate = true
                 if bestSummary.isEmpty {
                     bestSummary = summary

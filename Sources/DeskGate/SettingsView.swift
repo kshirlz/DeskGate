@@ -568,10 +568,10 @@ private struct GeneralTabView: View {
             Divider().padding(.leading, 14)
 
             SettingsRow(
-                title: "Gate read-only inspection",
-                subtitle: "Also prompt for snapshot, list-windows, and screenshots"
+                title: "Also gate headless background actions",
+                subtitle: "Prompt even when agent-desktop acts silently without taking cursor focus"
             ) {
-                Toggle("", isOn: $store.config.gateReadOnly)
+                Toggle("", isOn: $store.config.gateHeadless)
                     .toggleStyle(.switch)
                     .labelsHidden()
             }
@@ -961,12 +961,12 @@ private struct AgentsTabView: View {
 
         GroupedSectionCard(title: "Tool classification") {
             SettingsRow(
-                title: "Pass read-only inspection silently",
-                subtitle: "Read-only queries skip the notch prompt unless --headed is passed"
+                title: "Allow headless background actions silently",
+                subtitle: "Only prompt when an agent takes mouse/window focus (--headed or Computer Use)"
             ) {
                 Toggle("", isOn: Binding(
-                    get: { !store.config.gateReadOnly },
-                    set: { store.config.gateReadOnly = !$0 }
+                    get: { !store.config.gateHeadless },
+                    set: { store.config.gateHeadless = !$0 }
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
@@ -975,7 +975,7 @@ private struct AgentsTabView: View {
             Divider().padding(.leading, 14)
 
             VStack(alignment: .leading, spacing: 8) {
-                Text("Silent read-only subcommands")
+                Text("Silent headless commands (no cursor/focus steal)")
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
 
@@ -1000,8 +1000,8 @@ private struct AgentsTabView: View {
             Divider().padding(.leading, 14)
 
             SettingsRow(
-                title: "Always gate mutating & --headed actions",
-                subtitle: "click, type, press, drag, scroll, and Codex Computer Use"
+                title: "Always gate physical cursor & focus actions",
+                subtitle: "Codex Computer Use, --headed, focus-window, mouse-click, drag, launch --activate"
             ) {
                 Label("Protected", systemImage: "checkmark.shield")
                     .font(.system(size: 11.5, weight: .medium))

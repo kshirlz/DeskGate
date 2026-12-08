@@ -58,7 +58,12 @@ struct DeskGateConfig: Codable, Equatable {
     /// Seconds of inactivity before an approved desktop lease automatically expires.
     var leaseIdleTimeoutSeconds: Int = 90
 
-    /// If false, read-only agent-desktop commands (snapshot, list-windows, etc.) pass without prompting.
+    /// If false (default), silent headless agent-desktop actions pass without prompting;
+    /// DeskGate only prompts when an agent takes physical mouse/keyboard/window focus
+    /// (Codex Computer Use, `agent-desktop --headed`, `focus-window`, `mouse-*`, etc.).
+    var gateHeadless: Bool = false
+
+    /// Legacy alias: if true, even read-only inspection queries (`snapshot`, `list-windows`) are gated.
     var gateReadOnly: Bool = false
 
     /// Show a live indicator while a lease is active.
@@ -77,6 +82,27 @@ struct DeskGateConfig: Codable, Equatable {
 
     /// Master switch to temporarily bypass gating without editing hooks.
     var enabled: Bool = true
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mode = try c.decodeIfPresent(GateMode.self, forKey: .mode) ?? .countdown
+        countdownSeconds = try c.decodeIfPresent(Int.self, forKey: .countdownSeconds) ?? 5
+        manualTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .manualTimeoutSeconds) ?? 90
+        snoozePresets = try c.decodeIfPresent([Int].self, forKey: .snoozePresets) ?? [30, 60, 120]
+        maxSnoozeTotalSeconds = try c.decodeIfPresent(Int.self, forKey: .maxSnoozeTotalSeconds) ?? 480
+        leaseIdleTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .leaseIdleTimeoutSeconds) ?? 90
+        gateHeadless = try c.decodeIfPresent(Bool.self, forKey: .gateHeadless) ?? false
+        gateReadOnly = try c.decodeIfPresent(Bool.self, forKey: .gateReadOnly) ?? false
+        showActiveIndicator = try c.decodeIfPresent(Bool.self, forKey: .showActiveIndicator) ?? true
+        showDoneToast = try c.decodeIfPresent(Bool.self, forKey: .showDoneToast) ?? true
+        soundEnabled = try c.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? true
+        requestSound = try c.decodeIfPresent(String.self, forKey: .requestSound) ?? "Ping"
+        doneSound = try c.decodeIfPresent(String.self, forKey: .doneSound) ?? "Glass"
+        position = try c.decodeIfPresent(HUDPosition.self, forKey: .position) ?? .notch
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+    }
 
     static let availableSounds: [String] = [
         "Ping", "Glass", "Pop", "Tink", "Submarine", "Purr", "Hero", "Basso", "None"
@@ -187,6 +213,11 @@ struct DeskGateConfig: Codable, Equatable {
                 return .failure(.invalidValue("leaseIdleTimeoutSeconds must be between 15 and 600"))
             }
             leaseIdleTimeoutSeconds = n
+        case "gateHeadless", "headless":
+            guard let b = parseBool(value) else {
+                return .failure(.invalidValue("gateHeadless must be true or false"))
+            }
+            gateHeadless = b
         case "gateReadOnly":
             guard let b = parseBool(value) else {
                 return .failure(.invalidValue("gateReadOnly must be true or false"))
@@ -638,14 +669,9 @@ enum HookInspector {
             ],
             "Stop": [
                 [
-                    "matcher": ".*",
-                    "hooks": [
-                        [
-                            "type": "command",
-                            "command": "\(binaryPath) hook antigravity stop",
-                            "timeout": 15
-                        ]
-                    ]
+                    "type": "command",
+                    "command": "\(binaryPath) hook antigravity stop",
+                    "timeout": 15
                 ]
             ]
         ]

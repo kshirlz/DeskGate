@@ -9,9 +9,12 @@ enum HumanActionFormatter {
             return toolLabel.isEmpty ? "Desktop automation" : toolLabel
         }
 
-        // Handle `agent-desktop <subcommand> ...`
+        // Handle `agent-desktop [--headed] <subcommand> ...`
         if trimmed.hasPrefix("agent-desktop ") {
-            let rest = String(trimmed.dropFirst("agent-desktop ".count))
+            var rest = String(trimmed.dropFirst("agent-desktop ".count))
+            if rest.hasPrefix("--headed ") {
+                rest = String(rest.dropFirst("--headed ".count))
+            }
             let parts = rest.split(separator: " ", maxSplits: 1).map(String.init)
             let verb = parts.first?.lowercased() ?? ""
             let tail = parts.count > 1 ? parts[1] : ""
@@ -22,6 +25,13 @@ enum HumanActionFormatter {
             }
 
             switch verb {
+            case "launch":
+                let appName = tail.replacingOccurrences(of: "--activate", with: "").trimmingCharacters(in: .whitespaces)
+                return appName.isEmpty ? "Launch & focus app" : "Launch & focus \(appName)"
+            case "focus-window":
+                return tail.isEmpty ? "Focus application window" : "Focus \(tail)"
+            case "mouse-click", "mouse-move", "hover":
+                return "Move cursor & interact on screen"
             case "click":
                 return "Click element on screen"
             case "double-click", "doubleclick":

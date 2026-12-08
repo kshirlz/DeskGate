@@ -381,7 +381,8 @@ enum NotchWingMetrics {
 // MARK: - 1. Request & Snooze HUD ViewModel + View
 
 final class RequestHUDModel: ObservableObject {
-    enum Phase {
+    enum Phase: Equatable {
+        case queued(activeAgent: String)
         case prompt
         case snoozed
     }
@@ -400,6 +401,7 @@ final class RequestHUDModel: ObservableObject {
     let onDeny: () -> Void
     let onSnooze: (Int) -> Void
     let onAddSnooze: (Int) -> Void
+    let onStopActiveAgent: () -> Void
 
     init(
         agentName: String,
@@ -411,7 +413,8 @@ final class RequestHUDModel: ObservableObject {
         onAllow: @escaping () -> Void,
         onDeny: @escaping () -> Void,
         onSnooze: @escaping (Int) -> Void,
-        onAddSnooze: @escaping (Int) -> Void
+        onAddSnooze: @escaping (Int) -> Void,
+        onStopActiveAgent: @escaping () -> Void = {}
     ) {
         self.agentName = agentName
         self.subtitle = subtitle
@@ -424,6 +427,7 @@ final class RequestHUDModel: ObservableObject {
         self.onDeny = onDeny
         self.onSnooze = onSnooze
         self.onAddSnooze = onAddSnooze
+        self.onStopActiveAgent = onStopActiveAgent
     }
 
     var displaySeconds: Int {
@@ -441,11 +445,138 @@ struct RequestHUDView: View {
     var body: some View {
         Group {
             switch model.phase {
+            case .queued(let activeAgent):
+                queuedContainer(activeAgent: activeAgent)
             case .prompt:
                 promptContainer
             case .snoozed:
                 snoozedContainer
             }
+        }
+    }
+
+    @ViewBuilder
+    private func queuedContainer(activeAgent: String) -> some View {
+        let isBlack = model.surfaceStyle.isBlackIsland
+
+        let activeLeft = HStack(spacing: 7) {
+            Image(systemName: "cursorarrow.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Color(red: 0.04, green: 0.52, blue: 1.0))
+            Text("\(activeAgent) active")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isBlack ? Color(white: 0.96) : Color.primary)
+                .fixedSize()
+        }
+
+        let activeStop = CapsuleActionButton(
+            title: "Stop",
+            tone: isBlack ? .islandDestructive : .glassDestructive,
+            compact: true,
+            action: model.onStopActiveAgent
+        )
+
+        let nextInLineRow = HStack(spacing: 11) {
+            AgentGlyphView(agentName: model.agentName, isDarkSurface: isBlack)
+                .scaleEffect(0.84)
+                .frame(width: 30, height: 30)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(model.agentName) is next in line")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(isBlack ? Color(white: 0.96) : Color.primary)
+                    .lineLimit(1)
+
+                Text("Waiting for \(activeAgent) · \(model.subtitle)")
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(isBlack ? Color.white.opacity(0.60) : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 8)
+
+            CapsuleActionButton(
+                title: "Cancel",
+                tone: isBlack ? .islandQuiet : .glassQuiet,
+                compact: true,
+                action: model.onDeny
+            )
+        }
+
+        switch model.surfaceStyle {
+        case .hardwareNotch(let notchW, let notchH):
+            VStack(spacing: 0) {
+                // Top ear band flanking the physical MacBook camera notch: keeps active agent + Stop visible!
+                HStack(spacing: 0) {
+                    activeLeft
+                        .padding(.leading, 14)
+                        .padding(.trailing, 4)
+                        .frame(width: NotchWingMetrics.activeEarWidth, alignment: .trailing)
+
+                    Color.clear
+                        .frame(width: notchW + 16)
+
+                    activeStop
+                        .padding(.leading, 4)
+                        .padding(.trailing, 10)
+                        .frame(width: NotchWingMetrics.activeEarWidth, alignment: .leading)
+                }
+                .frame(height: max(36, notchH + 2))
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.10))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 16)
+
+                // Below the physical notch: clean "Next in line" row with Cancel only (no Allow or snooze clutter)
+                nextInLineRow
+                    .padding(.horizontal, 16)
+                    .padding(.top, 11)
+                    .padding(.bottom, 13)
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(ConcaveNotchShape(filletRadius: 12, bottomRadius: 20).fill(Color.black))
+            .shadow(color: Color.black.opacity(0.36), radius: 18, y: 8)
+
+        case .floatingIsland, .cornerGlass:
+            VStack(spacing: 0) {
+                HStack {
+                    activeLeft
+                    Spacer()
+                    activeStop
+                }
+                .padding(.horizontal, 15)
+                .padding(.top, 11)
+                .padding(.bottom, 9)
+
+                Rectangle()
+                    .fill(isBlack ? Color.white.opacity(0.11) : Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 15)
+
+                nextInLineRow
+                    .padding(.horizontal, 15)
+                    .padding(.top, 10)
+                    .padding(.bottom, 12)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(
+                Group {
+                    if isBlack {
+                        RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color.black)
+                    } else {
+                        VisualEffectBackdrop(material: .hudWindow)
+                            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    }
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(isBlack ? Color.white.opacity(0.13) : Color.primary.opacity(0.12), lineWidth: 0.5)
+            )
+            .shadow(color: Color.black.opacity(isBlack ? 0.34 : 0.18), radius: 18, y: 8)
         }
     }
 

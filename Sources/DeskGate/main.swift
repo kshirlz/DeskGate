@@ -23,7 +23,7 @@ func printUsage() {
       desk-gate preview <state> [--agent NAME] [--position notch|top-right|bottom-right]
                         [--duration SEC] [--reason TEXT] [--silent]
                                                            Inspect any HUD UI state non-destructively:
-                                                           prompt | manual | conflict | snooze |
+                                                           prompt | manual | queued | snooze |
                                                            active | done | stopped | tour
 
     COMMON SETTINGS:
@@ -249,8 +249,8 @@ case "preview":
     if state.lowercased() == "tour" || state.lowercased() == "all" {
         let stepDur = durOverride ?? 2.4
         let steps: [(String, String, String?)] = [
-            ("prompt", "Codex", "agent-desktop click @s1:e4"),
-            ("conflict", "Gemini", "agent-desktop type \"Reply in Mail\""),
+            ("prompt", "Codex", "agent-desktop --headed click @s1:e4"),
+            ("queued", "Gemini", "agent-desktop --headed type \"Quarterly review\""),
             ("snooze", "Codex", nil),
             ("active", "Codex", nil),
             ("done", "Codex", nil),

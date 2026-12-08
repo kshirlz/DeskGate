@@ -162,10 +162,12 @@ private struct PaddedHUDHost<Content: View>: View {
 
 enum HUDRunner {
     static func promptForControl(
+        sessionId: String,
         agentName: String,
         toolLabel: String,
         actionSummary: String,
         conflictNote: String?,
+        queuedBehind: DesktopLease? = nil,
         config: DeskGateConfig
     ) -> GateOutcome {
         guard NSScreen.screens.first != nil else {
@@ -179,12 +181,16 @@ enum HUDRunner {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
 
+        let startPhase: RequestHUDModel.Phase = queuedBehind.map { .queued(activeAgent: $0.agentName) } ?? .prompt
         let controller = RequestHUDController(
+            sessionId: sessionId,
             agentName: agentName,
             toolLabel: toolLabel,
             actionSummary: actionSummary,
             conflictNote: conflictNote,
-            config: config
+            config: config,
+            initialPhase: startPhase,
+            queuedBehindSessionId: queuedBehind?.sessionId
         )
         return controller.runModal()
     }
@@ -272,15 +278,16 @@ enum HUDRunner {
             )
             _ = controller.runModal()
 
-        case "conflict":
-            cfg.mode = .manual
+        case "queued", "conflict":
             let other = agentName.lowercased().contains("codex") ? "Gemini" : "Codex"
             let controller = RequestHUDController(
+                sessionId: "preview-queued",
                 agentName: agentName,
                 toolLabel: "agent-desktop",
-                actionSummary: reason ?? "agent-desktop type \"Reply in Mail\"",
-                conflictNote: "\(other) currently holds desktop control",
+                actionSummary: reason ?? "agent-desktop --headed type \"Quarterly review\"",
+                conflictNote: nil,
                 config: cfg,
+                initialPhase: .queued(activeAgent: other),
                 previewOnly: true,
                 autoDismissAfter: durationOverride
             )
@@ -341,6 +348,7 @@ enum HUDRunner {
 // MARK: - 1. Request & Snooze HUD Controller
 
 private final class RequestHUDController: NSObject {
+    private let sessionId: String
     private let agentName: String
     private let toolLabel: String
     private let actionSummary: String
@@ -352,15 +360,19 @@ private final class RequestHUDController: NSObject {
     private let initialSnoozeSeconds: Double
     private let previewOnly: Bool
     private let autoDismissAfter: Double?
+    private var queuedBehindSessionId: String?
 
     private var model: RequestHUDModel!
     private var panel: NonActivatingPanel!
     private var timer: Timer?
     private var elapsedPreviewSeconds: Double = 0
+    private var elapsedQueueSeconds: Double = 0
+    private var queuePollCounter: Int = 0
     private var totalSnoozedSeconds: Double = 0
     private var outcome: GateOutcome = .deny("Cancelled")
 
     init(
+        sessionId: String = "preview",
         agentName: String,
         toolLabel: String,
         actionSummary: String,
@@ -368,9 +380,11 @@ private final class RequestHUDController: NSObject {
         config: DeskGateConfig,
         initialPhase: RequestHUDModel.Phase = .prompt,
         initialSnoozeSeconds: Double = 30,
+        queuedBehindSessionId: String? = nil,
         previewOnly: Bool = false,
         autoDismissAfter: Double? = nil
     ) {
+        self.sessionId = sessionId
         self.agentName = agentName
         self.toolLabel = toolLabel
         self.actionSummary = actionSummary
@@ -378,6 +392,7 @@ private final class RequestHUDController: NSObject {
         self.config = config
         self.initialPhase = initialPhase
         self.initialSnoozeSeconds = initialSnoozeSeconds
+        self.queuedBehindSessionId = queuedBehindSessionId
         self.previewOnly = previewOnly
         self.autoDismissAfter = autoDismissAfter
         self.targetScreen = HUDPlacement.targetScreen()
@@ -394,6 +409,16 @@ private final class RequestHUDController: NSObject {
 
     private func contentSize(for phase: RequestHUDModel.Phase) -> NSSize {
         switch phase {
+        case .queued:
+            switch surfaceStyle {
+            case .hardwareNotch(let notchW, let notchH):
+                // Match ActivePillView width exactly so the notch drops cleanly downward with zero horizontal jitter
+                let totalW = notchW + 16 + (NotchWingMetrics.activeEarWidth * 2) + 24
+                return NSSize(width: totalW, height: max(36, notchH + 2) + 56)
+            case .floatingIsland, .cornerGlass:
+                return NSSize(width: 384, height: 102)
+            }
+
         case .prompt:
             let hasConflict = conflictNote != nil
             switch surfaceStyle {
@@ -430,10 +455,16 @@ private final class RequestHUDController: NSObject {
             initialSeconds: initSecs,
             onAllow: { [weak self] in self?.finish(with: .allow) },
             onDeny: { [weak self] in
-                self?.finish(with: .deny("User declined desktop control right now. Do not touch the desktop until the user asks or confirms they are ready."))
+                guard let self = self else { return }
+                if case .queued(let activeAgent) = self.model.phase {
+                    self.finish(with: .deny("User cancelled queued desktop control request while \(activeAgent) was active. Ask the user before retrying."))
+                } else {
+                    self.finish(with: .deny("User declined desktop control right now. Do not touch the desktop until the user asks or confirms they are ready."))
+                }
             },
             onSnooze: { [weak self] secs in self?.enterSnooze(seconds: secs) },
-            onAddSnooze: { [weak self] bump in self?.addSnooze(seconds: bump) }
+            onAddSnooze: { [weak self] bump in self?.addSnooze(seconds: bump) },
+            onStopActiveAgent: { [weak self] in self?.stopActiveAgentAndPromote() }
         )
         model.phase = initialPhase
 
@@ -509,19 +540,66 @@ private final class RequestHUDController: NSObject {
         model.totalSeconds += bump
     }
 
+    private func stopActiveAgentAndPromote() {
+        if previewOnly {
+            promoteFromQueueToPrompt()
+            return
+        }
+        if let activeId = queuedBehindSessionId {
+            LeaseManager.revokeLease(sessionId: activeId)
+        } else {
+            LeaseManager.revokeOtherLeases(except: sessionId)
+        }
+        promoteFromQueueToPrompt()
+    }
+
+    private func promoteFromQueueToPrompt() {
+        queuedBehindSessionId = nil
+        let fresh = initialPromptSeconds()
+        model.totalSeconds = fresh
+        model.remainingSeconds = fresh
+        transitionTo(phase: .prompt)
+        HUDPlacement.playSound(config.requestSound, enabled: config.soundEnabled)
+    }
+
     private func tick() {
-        model.remainingSeconds -= 0.1
         elapsedPreviewSeconds += 0.1
         if let auto = autoDismissAfter, elapsedPreviewSeconds >= auto {
             finish(with: .allow)
             return
         }
+
+        if case .queued(let activeAgent) = model.phase {
+            if previewOnly { return }
+            elapsedQueueSeconds += 0.1
+            queuePollCounter += 1
+            if queuePollCounter >= 4 {
+                queuePollCounter = 0
+                if let stillActive = LeaseManager.activeLeases().first(where: { $0.sessionId != sessionId }) {
+                    queuedBehindSessionId = stillActive.sessionId
+                    if stillActive.agentName != activeAgent {
+                        model.phase = .queued(activeAgent: stillActive.agentName)
+                    }
+                } else {
+                    promoteFromQueueToPrompt()
+                    return
+                }
+            }
+            if config.queueWaitSeconds > 0 && elapsedQueueSeconds >= Double(config.queueWaitSeconds) {
+                finish(with: .deny("Timed out waiting in queue while \(activeAgent) held desktop control. Ask the user before retrying."))
+            }
+            return
+        }
+
+        model.remainingSeconds -= 0.1
         if model.phase == .snoozed {
             totalSnoozedSeconds += 0.1
         }
 
         if model.remainingSeconds <= 0 {
             switch model.phase {
+            case .queued:
+                break
             case .prompt:
                 if config.mode == .countdown {
                     finish(with: .allow)

@@ -187,7 +187,16 @@ enum ToolClassifier {
         }
 
         if !foundAny {
+            if let fallback = classifyIndirectAgentDesktopReference(source, toolLabel: "exec", config: config) {
+                return fallback
+            }
             return ToolClassification(shouldGate: false, isDesktopTool: false, isReadOnly: true, toolLabel: "exec", actionSummary: "")
+        }
+
+        if !needsGate,
+           let fallback = classifyIndirectAgentDesktopReference(source, toolLabel: "exec", config: config),
+           fallback.shouldGate {
+            return fallback
         }
 
         return ToolClassification(
@@ -197,6 +206,28 @@ enum ToolClassifier {
             toolLabel: "agent-desktop",
             actionSummary: bestSummary
         )
+    }
+
+    /// Catches indirect or dynamically constructed invocations such as `x=agent-desktop; "$x" --headed click ...`
+    /// or JS template/concatenation expressions referencing `agent-desktop` alongside focus-taking flags/subcommands.
+    private static func classifyIndirectAgentDesktopReference(_ text: String, toolLabel: String, config: DeskGateConfig) -> ToolClassification? {
+        guard text.contains("agent-desktop") || text.contains("agent_desktop") else { return nil }
+        let lower = text.lowercased()
+        let hasFocusFlag = lower.contains("--headed") || (lower.contains("launch") && lower.contains("--activate"))
+        let matchedFocusSub = focusStealingAgentDesktopSubcommands.first { sub in
+            lower.range(of: #"(?<![a-z0-9_-])\#(sub)(?![a-z0-9_-])"#, options: .regularExpression) != nil
+        }
+        if hasFocusFlag || matchedFocusSub != nil {
+            let summary = matchedFocusSub.map { "agent-desktop \($0)" } ?? "agent-desktop --headed"
+            return ToolClassification(
+                shouldGate: true,
+                isDesktopTool: true,
+                isReadOnly: false,
+                toolLabel: "agent-desktop",
+                actionSummary: summary
+            )
+        }
+        return nil
     }
 
     private static func extractQuotedStringLiterals(from source: String) -> [String] {
@@ -354,7 +385,16 @@ enum ToolClassifier {
         }
 
         if !foundAny {
+            if let fallback = classifyIndirectAgentDesktopReference(commandLine, toolLabel: "shell", config: config) {
+                return fallback
+            }
             return ToolClassification(shouldGate: false, isDesktopTool: false, isReadOnly: true, toolLabel: "shell", actionSummary: "")
+        }
+
+        if !needsGate,
+           let fallback = classifyIndirectAgentDesktopReference(commandLine, toolLabel: "shell", config: config),
+           fallback.shouldGate {
+            return fallback
         }
 
         return ToolClassification(

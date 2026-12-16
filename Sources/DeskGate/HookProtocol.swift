@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum HookProvider: String {
     case antigravity
@@ -20,38 +21,92 @@ enum GateOutcome {
 }
 
 enum HookProtocol {
+    private static let maxStdinBytes = 2 * 1024 * 1024
+
     static func handle(provider: HookProvider, event: String) -> Int32 {
-        let stdinData = FileHandle.standardInput.readDataToEndOfFile()
-        let json = (try? JSONSerialization.jsonObject(with: stdinData)) as? [String: Any] ?? [:]
+        let stdinResult = readBoundedStdin(maxBytes: maxStdinBytes)
 
         switch event.lowercased() {
         case "pre-tool", "pretooluse", "pre_tool":
-            return handlePreTool(provider: provider, payload: json)
+            let config = DeskGateConfig.load()
+            if !config.enabled {
+                emitPreToolResponse(provider: provider, outcome: .allow)
+                return 0
+            }
+            switch stdinResult {
+            case .tooLarge:
+                let reason = "DeskGate denied hook call: payload exceeded \(maxStdinBytes) byte limit."
+                appendEventLog("DENY session=\(provider.rawValue)-invalid agent=\(provider.displayAgentName) reason=payload_too_large")
+                emitPreToolResponse(provider: provider, outcome: .deny(reason))
+                return 0
+            case .ok(let data):
+                guard !data.isEmpty,
+                      let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    let reason = "DeskGate denied hook call: malformed or empty hook JSON payload."
+                    appendEventLog("DENY session=\(provider.rawValue)-invalid agent=\(provider.displayAgentName) reason=malformed_json")
+                    emitPreToolResponse(provider: provider, outcome: .deny(reason))
+                    return 0
+                }
+                return handlePreTool(provider: provider, payload: parsed, config: config)
+            }
+
         case "stop":
-            return handleStop(provider: provider, payload: json)
+            if case .ok(let data) = stdinResult,
+               !data.isEmpty,
+               let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return handleStop(provider: provider, payload: parsed)
+            }
+            print("{}")
+            return 0
+
         default:
             fputs("Unknown hook event: \(event)\n", stderr)
             return 1
         }
     }
 
-    private static func handlePreTool(provider: HookProvider, payload: [String: Any]) -> Int32 {
-        let config = DeskGateConfig.load()
-        if !config.enabled {
-            emitPreToolResponse(provider: provider, outcome: .allow)
+    private enum StdinReadResult {
+        case ok(Data)
+        case tooLarge
+    }
+
+    private static func readBoundedStdin(maxBytes: Int) -> StdinReadResult {
+        var data = Data()
+        let chunkSize = 65_536
+        var buf = [UInt8](repeating: 0, count: chunkSize)
+        while true {
+            let n = Darwin.read(STDIN_FILENO, &buf, chunkSize)
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            if data.count + n > maxBytes {
+                return .tooLarge
+            }
+            data.append(contentsOf: buf[0..<n])
+        }
+        return .ok(data)
+    }
+
+    private static func handlePreTool(provider: HookProvider, payload: [String: Any], config: DeskGateConfig) -> Int32 {
+        let (toolName, args) = extractToolCall(from: payload, provider: provider)
+        if toolName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let reason = "DeskGate denied hook call: missing required tool name in hook payload."
+            appendEventLog("DENY session=\(provider.rawValue)-invalid agent=\(provider.displayAgentName) reason=missing_tool_name")
+            emitPreToolResponse(provider: provider, outcome: .deny(reason))
             return 0
         }
 
-        let sessionId = extractSessionId(from: payload, provider: provider)
-        let (toolName, args) = extractToolCall(from: payload, provider: provider)
         let classification = ToolClassifier.classify(toolName: toolName, args: args, config: config)
-
         if !classification.shouldGate {
             emitPreToolResponse(provider: provider, outcome: .allow)
             return 0
         }
 
-        appendEventLog("HOOK pre-tool provider=\(provider.rawValue) session=\(sessionId) tool=\(toolName) action=\(classification.actionSummary)")
+        let sessionId = extractSessionId(from: payload, provider: provider) ?? "\(provider.rawValue)-ephemeral-\(UUID().uuidString)"
+        let safeAction = redactActionSummaryForLog(classification.actionSummary)
+        appendEventLog("HOOK pre-tool provider=\(provider.rawValue) session=\(sanitizeLogField(sessionId)) tool=\(sanitizeLogField(toolName)) action=\(safeAction)")
 
         let outcome = evaluateGateRequest(
             sessionId: sessionId,
@@ -66,8 +121,9 @@ enum HookProtocol {
     }
 
     private static func handleStop(provider: HookProvider, payload: [String: Any]) -> Int32 {
-        let sessionId = extractSessionId(from: payload, provider: provider)
-        _ = LeaseManager.releaseLease(sessionId: sessionId, showToast: true)
+        if let sessionId = extractSessionId(from: payload, provider: provider) {
+            _ = LeaseManager.releaseLease(sessionId: sessionId, showToast: true)
+        }
         print("{}")
         return 0
     }
@@ -81,20 +137,25 @@ enum HookProtocol {
         config: DeskGateConfig,
         forcePrompt: Bool = false
     ) -> GateOutcome {
-        // Fast path: check existing session lease before acquiring the HUD lock
+        // Fast path: check existing session lease atomically before acquiring the HUD lock
         if !forcePrompt {
             switch LeaseManager.checkExistingLease(sessionId: sessionId) {
             case .active:
                 return .allow
             case .revoked:
                 return .deny("User revoked desktop control. Pause and ask the user before taking desktop control again.")
+            case .lockFailed:
+                return .deny("DeskGate could not verify lease state safely. Retry after checking ~/.config/desk-gate permissions.")
             case .none:
                 break
             }
         }
 
         let lock = GateLock()
-        lock.acquire()
+        guard lock.acquire() else {
+            appendEventLog("DENY session=\(sanitizeLogField(sessionId)) agent=\(sanitizeLogField(agentName)) reason=gate_lock_failed")
+            return .deny("DeskGate could not acquire its coordination lock safely. Check ~/.config/desk-gate permissions.")
+        }
         defer { lock.release() }
 
         // Re-check after acquiring lock in case a parallel call in the same session just got approved
@@ -104,6 +165,8 @@ enum HookProtocol {
                 return .allow
             case .revoked:
                 return .deny("User revoked desktop control. Pause and ask the user before taking desktop control again.")
+            case .lockFailed:
+                return .deny("DeskGate could not verify lease state safely. Retry after checking ~/.config/desk-gate permissions.")
             case .none:
                 break
             }
@@ -119,7 +182,7 @@ enum HookProtocol {
         let queuedBehind: DesktopLease?
         let conflictNote: String?
         if freshConfig.exclusiveControl && !forcePrompt, let other = otherActive {
-            appendEventLog("QUEUE session=\(sessionId) agent=\(agentName) waitingFor=\(other.agentName)")
+            appendEventLog("QUEUE session=\(sanitizeLogField(sessionId)) agent=\(sanitizeLogField(agentName)) waitingFor=\(sanitizeLogField(other.agentName))")
             queuedBehind = other
             conflictNote = nil
         } else {
@@ -140,27 +203,32 @@ enum HookProtocol {
         switch decision {
         case .allow:
             let updatedConfig = DeskGateConfig.load()
-            _ = LeaseManager.grantLease(
+            guard LeaseManager.grantLease(
                 sessionId: sessionId,
                 agentName: agentName,
                 reason: actionSummary,
                 config: updatedConfig
-            )
+            ) != nil else {
+                return .deny("DeskGate could not persist desktop lease safely. Check ~/.config/desk-gate permissions.")
+            }
             return .allow
 
         case .deny(let reason):
-            appendEventLog("DENY session=\(sessionId) agent=\(agentName) reason=\(reason)")
+            appendEventLog("DENY session=\(sanitizeLogField(sessionId)) agent=\(sanitizeLogField(agentName)) reason=\(sanitizeLogField(reason))")
             return .deny(reason)
         }
     }
 
-    private static func extractSessionId(from payload: [String: Any], provider: HookProvider) -> String {
+    private static func extractSessionId(from payload: [String: Any], provider: HookProvider) -> String? {
         for key in ["conversationId", "session_id", "sessionId", "thread_id", "threadId"] {
-            if let s = payload[key] as? String, !s.isEmpty {
-                return "\(provider.rawValue)-\(s)"
+            if let s = payload[key] as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return "\(provider.rawValue)-\(trimmed)"
+                }
             }
         }
-        return "\(provider.rawValue)-default"
+        return nil
     }
 
     private static func extractToolCall(from payload: [String: Any], provider: HookProvider) -> (String, [String: Any]) {

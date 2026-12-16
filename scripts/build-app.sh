@@ -79,7 +79,7 @@ cat > "$APP_DIR/Contents/Info.plist" << PLIST
 PLIST
 
 if [ "$SIGNING_IDENTITY" = "-" ]; then
-  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - "$APP_DIR"
 else
   codesign --force --deep --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$APP_DIR"
 fi

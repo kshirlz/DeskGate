@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum GateMode: String, Codable, CaseIterable {
     case countdown
@@ -137,19 +138,22 @@ struct DeskGateConfig: Codable, Equatable {
         configDir.appendingPathComponent("gate.lock")
     }
 
+    static var leaseStateLockFile: URL {
+        configDir.appendingPathComponent("lease-state.lock")
+    }
+
     static var logFile: URL {
         configDir.appendingPathComponent("events.log")
     }
 
     static func ensureDirectories() {
-        let fm = FileManager.default
-        try? fm.createDirectory(at: configDir, withIntermediateDirectories: true)
-        try? fm.createDirectory(at: leasesDir, withIntermediateDirectories: true)
+        SecureFileIO.ensurePrivateDirectory(configDir)
+        SecureFileIO.ensurePrivateDirectory(leasesDir)
     }
 
     static func load() -> DeskGateConfig {
         ensureDirectories()
-        guard let data = try? Data(contentsOf: configFile) else {
+        guard let data = SecureFileIO.readRegularFile(at: configFile) else {
             let defaults = DeskGateConfig()
             defaults.save()
             return defaults
@@ -182,12 +186,7 @@ struct DeskGateConfig: Codable, Equatable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(self.clamped()) else { return false }
-        do {
-            try data.write(to: DeskGateConfig.configFile, options: .atomic)
-            return true
-        } catch {
-            return false
-        }
+        return SecureFileIO.writePrivateFile(data, to: DeskGateConfig.configFile, permissions: 0o600)
     }
 
     mutating func setKey(_ key: String, value: String) -> Result<String, ConfigError> {
@@ -317,30 +316,224 @@ func formatDurationVerbose(_ seconds: Int) -> String {
     return "\(seconds) sec"
 }
 
+// MARK: - Secure Local File I/O & Log Sanitization
+
+enum SecureFileIO {
+    /// Ensures `url` (and `configDir` if `url` is a child of it) is a real, non-symlink directory
+    /// owned by the current user with `0700` permissions. Returns `false` if tampered or invalid.
+    @discardableResult
+    static func ensurePrivateDirectory(_ url: URL) -> Bool {
+        let normalized = url.standardizedFileURL
+        // If this is a subdirectory inside configDir (e.g. leasesDir), validate configDir first
+        let cfgDir = DeskGateConfig.configDir.standardizedFileURL
+        if normalized.path != cfgDir.path && normalized.path.hasPrefix(cfgDir.path + "/") {
+            guard ensureSinglePrivateDirectory(cfgDir) else { return false }
+        }
+        return ensureSinglePrivateDirectory(normalized)
+    }
+
+    private static func ensureSinglePrivateDirectory(_ url: URL) -> Bool {
+        let fm = FileManager.default
+        var st = stat()
+        if lstat(url.path, &st) == 0 {
+            guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == getuid() else {
+                return false
+            }
+            return chmod(url.path, 0o700) == 0
+        }
+        guard errno == ENOENT else { return false }
+        do {
+            try fm.createDirectory(
+                at: url,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            return false
+        }
+        guard lstat(url.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == getuid() else {
+            return false
+        }
+        return chmod(url.path, 0o700) == 0
+    }
+
+    /// Reads a regular file owned by the current user without following symlinks on parent dir or file.
+    static func readRegularFile(at url: URL, maxBytes: Int = 2 * 1024 * 1024) -> Data? {
+        guard ensurePrivateDirectory(url.deletingLastPathComponent()) else { return nil }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid() else {
+            return nil
+        }
+
+        let fileSize = Int(st.st_size)
+        guard fileSize >= 0 && fileSize <= maxBytes else { return nil }
+        if fileSize == 0 { return Data() }
+
+        var data = Data(count: fileSize)
+        let bytesRead = data.withUnsafeMutableBytes { ptr -> Int in
+            guard let base = ptr.baseAddress else { return -1 }
+            var total = 0
+            while total < fileSize {
+                let n = read(fd, base.advanced(by: total), fileSize - total)
+                if n <= 0 { break }
+                total += n
+            }
+            return total
+        }
+        guard bytesRead >= 0 else { return nil }
+        if bytesRead < fileSize {
+            data.removeSubrange(bytesRead..<fileSize)
+        }
+        return data
+    }
+
+    /// Atomically writes a private file with restrictive POSIX permissions using `O_CREAT | O_EXCL | O_NOFOLLOW`,
+    /// refusing to traverse symlinked directories or replace symlinks / files owned by another user.
+    @discardableResult
+    static func writePrivateFile(_ data: Data, to url: URL, permissions: mode_t = 0o600) -> Bool {
+        let dir = url.deletingLastPathComponent()
+        guard ensurePrivateDirectory(dir) else { return false }
+
+        var existing = stat()
+        if lstat(url.path, &existing) == 0 {
+            guard (existing.st_mode & S_IFMT) == S_IFREG, existing.st_uid == getuid() else {
+                return false
+            }
+        }
+
+        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, permissions)
+        guard fd >= 0 else { return false }
+
+        let wroteAll: Bool = data.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return true }
+            var remaining = data.count
+            var offset = 0
+            while remaining > 0 {
+                let n = write(fd, base.advanced(by: offset), remaining)
+                if n <= 0 { return false }
+                offset += n
+                remaining -= n
+            }
+            return true
+        }
+        _ = fchmod(fd, permissions)
+        let closedOk = (close(fd) == 0)
+
+        guard wroteAll && closedOk else {
+            _ = unlink(tempURL.path)
+            return false
+        }
+        if rename(tempURL.path, url.path) != 0 {
+            _ = unlink(tempURL.path)
+            return false
+        }
+        return true
+    }
+
+    /// Opens an existing or newly created lock file safely (no symlinked parent dir or file, owner verified, 0600).
+    static func openPrivateLockFile(at url: URL) -> Int32 {
+        guard ensurePrivateDirectory(url.deletingLastPathComponent()) else { return -1 }
+        let fd = open(url.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return -1 }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == getuid() else {
+            close(fd)
+            return -1
+        }
+        _ = fchmod(fd, 0o600)
+        return fd
+    }
+}
+
+func sanitizeLogField(_ raw: String) -> String {
+    var out = ""
+    out.reserveCapacity(raw.count)
+    for scalar in raw.unicodeScalars {
+        if scalar.value < 0x20 || scalar.value == 0x7F {
+            out.append(" ")
+        } else {
+            out.unicodeScalars.append(scalar)
+        }
+    }
+    return out.trimmingCharacters(in: .whitespaces)
+}
+
+/// Redacts potentially sensitive typed or set-value text before persisting action summaries to leases or logs.
+func redactActionSummaryForLog(_ summary: String) -> String {
+    let cleaned = sanitizeLogField(summary)
+    if cleaned.hasPrefix("agent-desktop ") {
+        let tokens = cleaned.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        let sensitiveSubcommands: Set<String> = [
+            "type", "set-value", "set_value", "paste", "fill", "input", "clipboard"
+        ]
+        if let idx = tokens.firstIndex(where: { sensitiveSubcommands.contains($0.lowercased()) }),
+           idx + 1 < tokens.count {
+            let sub = tokens[idx].lowercased()
+            if (sub == "set-value" || sub == "set_value") && idx + 2 < tokens.count {
+                // Keep target identifier (`set-value <target>`), redact the value argument(s)
+                let prefix = tokens[0...(idx + 1)].joined(separator: " ")
+                return "\(prefix) [redacted]"
+            }
+            let prefix = tokens[0...idx].joined(separator: " ")
+            return "\(prefix) [redacted]"
+        }
+    }
+    if let range = cleaned.range(of: ": \"") {
+        return String(cleaned[..<range.lowerBound]) + ": [redacted]"
+    }
+    return cleaned
+}
+
 // MARK: - Event Logging & Log Reader
 
 func appendEventLog(_ message: String) {
-    DeskGateConfig.ensureDirectories()
-    let formatter = ISO8601DateFormatter()
-    let line = "[\(formatter.string(from: Date()))] \(message)\n"
     let url = DeskGateConfig.logFile
-    if let handle = try? FileHandle(forWritingTo: url) {
-        defer { try? handle.close() }
-        _ = try? handle.seekToEnd()
-        if let data = line.data(using: .utf8) {
-            try? handle.write(contentsOf: data)
+    guard SecureFileIO.ensurePrivateDirectory(url.deletingLastPathComponent()) else { return }
+    let formatter = ISO8601DateFormatter()
+    let safeMessage = sanitizeLogField(message)
+    let line = "[\(formatter.string(from: Date()))] \(safeMessage)\n"
+
+    let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0o600)
+    guard fd >= 0 else { return }
+
+    var st = stat()
+    let validFile = (fstat(fd, &st) == 0) && ((st.st_mode & S_IFMT) == S_IFREG) && (st.st_uid == getuid())
+    if validFile, let data = line.data(using: .utf8) {
+        _ = fchmod(fd, 0o600)
+        data.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            var offset = 0
+            while offset < data.count {
+                let n = write(fd, base.advanced(by: offset), data.count - offset)
+                if n <= 0 { break }
+                offset += n
+            }
         }
-    } else {
-        try? line.write(to: url, atomically: true, encoding: .utf8)
     }
+    let currentSize = st.st_size
+    close(fd)
+
     // Keep log compact (< 128 KB)
-    if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-       let size = attrs[.size] as? NSNumber,
-       size.intValue > 131_072,
-       let content = try? String(contentsOf: url, encoding: .utf8) {
+    if validFile && currentSize > 131_072,
+       let rawData = SecureFileIO.readRegularFile(at: url),
+       let content = String(data: rawData, encoding: .utf8) {
         let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
         let trimmed = lines.suffix(300).joined(separator: "\n")
-        try? trimmed.write(to: url, atomically: true, encoding: .utf8)
+        if let outData = trimmed.data(using: .utf8) {
+            SecureFileIO.writePrivateFile(outData, to: url, permissions: 0o600)
+        }
     }
 }
 
@@ -627,19 +820,57 @@ enum HookInspector {
         return results
     }
 
+    /// Safely shell-escapes `binaryPath` when it contains whitespace or shell metacharacters,
+    /// while preserving clean unquoted paths for safe POSIX paths (so existing Codex hook hashes stay stable).
+    static func shellEscapeCommandPath(_ path: String) -> String {
+        let safeScalars = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./~-")
+        if !path.isEmpty && path.unicodeScalars.allSatisfy({ safeScalars.contains($0) }) {
+            return path
+        }
+        return "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func loadExistingJSONDictionary(at url: URL) -> Result<[String: Any], Error> {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else {
+            return .success([:])
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            if data.isEmpty || String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true {
+                return .success([:])
+            }
+            guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return .failure(NSError(domain: "DeskGate", code: 2, userInfo: [NSLocalizedDescriptionKey: "Existing file is not a JSON object: \(url.path)"]))
+            }
+            return .success(parsed)
+        } catch {
+            return .failure(error)
+        }
+    }
+
     private static func installCodexOrClaudeHooks(path: String, provider: String, binaryPath: String, wrapInSettings: Bool) -> Bool {
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        var root: [String: Any] = [:]
-        if let data = try? Data(contentsOf: url),
-           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        // Never overwrite an unreadable or malformed settings/hooks JSON file with an empty object.
+        var root: [String: Any]
+        switch loadExistingJSONDictionary(at: url) {
+        case .success(let parsed):
             root = parsed
+        case .failure(let err):
+            fputs("DeskGate refused to overwrite malformed JSON at \(path): \(err.localizedDescription)\n", stderr)
+            return false
         }
 
+        if let existingHooks = root["hooks"], !(existingHooks is [String: Any]) {
+            fputs("DeskGate refused to overwrite non-object 'hooks' field in \(path)\n", stderr)
+            return false
+        }
         var hooksObj = (root["hooks"] as? [String: Any]) ?? [:]
-        let preCmd = "\(binaryPath) hook \(provider) pre-tool"
-        let stopCmd = "\(binaryPath) hook \(provider) stop"
+        let quotedBin = shellEscapeCommandPath(binaryPath)
+        let preCmd = "\(quotedBin) hook \(provider) pre-tool"
+        let stopCmd = "\(quotedBin) hook \(provider) stop"
 
         let preEntry: [String: Any] = [
             "matcher": "Bash|exec|shell|shell_command|exec_command|local_shell|.*computer[_-]?use.*|.*agent[_-]?desktop.*",
@@ -663,8 +894,35 @@ enum HookInspector {
             ]
         ]
 
-        hooksObj["PreToolUse"] = upsertHookEntry(in: hooksObj["PreToolUse"] as? [[String: Any]] ?? [], replacement: preEntry, matchSubstring: "desk-gate hook \(provider) pre-tool")
-        hooksObj["Stop"] = upsertHookEntry(in: hooksObj["Stop"] as? [[String: Any]] ?? [], replacement: stopEntry, matchSubstring: "desk-gate hook \(provider) stop")
+        var existingPre: [[String: Any]] = []
+        if let rawPre = hooksObj["PreToolUse"] {
+            guard let typedPre = rawPre as? [[String: Any]] else {
+                fputs("DeskGate refused to overwrite non-array 'hooks.PreToolUse' field in \(path)\n", stderr)
+                return false
+            }
+            existingPre = typedPre
+        }
+        var existingStop: [[String: Any]] = []
+        if let rawStop = hooksObj["Stop"] {
+            guard let typedStop = rawStop as? [[String: Any]] else {
+                fputs("DeskGate refused to overwrite non-array 'hooks.Stop' field in \(path)\n", stderr)
+                return false
+            }
+            existingStop = typedStop
+        }
+
+        hooksObj["PreToolUse"] = upsertHookEntry(
+            in: existingPre,
+            replacement: preEntry,
+            provider: provider,
+            event: "pre-tool"
+        )
+        hooksObj["Stop"] = upsertHookEntry(
+            in: existingStop,
+            replacement: stopEntry,
+            provider: provider,
+            event: "stop"
+        )
         root["hooks"] = hooksObj
 
         guard let out = try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
@@ -678,22 +936,39 @@ enum HookInspector {
         }
     }
 
-    private static func upsertHookEntry(in list: [[String: Any]], replacement: [String: Any], matchSubstring: String) -> [[String: Any]] {
+    private static func isDeskGateHookCommand(_ command: String, provider: String, event: String) -> Bool {
+        return command.contains("desk-gate hook \(provider) \(event)")
+            || command.contains("desk-gate' hook \(provider) \(event)")
+            || command.contains("desk-gate\" hook \(provider) \(event)")
+    }
+
+    /// Replaces or inserts DeskGate's hook entry while preserving any unrelated user hooks
+    /// (even if a user previously placed another hook inside the same matcher group).
+    private static func upsertHookEntry(in list: [[String: Any]], replacement: [String: Any], provider: String, event: String) -> [[String: Any]] {
         var result: [[String: Any]] = []
-        var replaced = false
+        var inserted = false
         for item in list {
             let subhooks = item["hooks"] as? [[String: Any]] ?? []
-            let matches = subhooks.contains { ($0["command"] as? String)?.contains(matchSubstring) == true }
-            if matches {
-                if !replaced {
+            let nonDeskGate = subhooks.filter { sub in
+                guard let cmd = sub["command"] as? String else { return true }
+                return !isDeskGateHookCommand(cmd, provider: provider, event: event)
+            }
+            let hadDeskGate = nonDeskGate.count != subhooks.count
+            if hadDeskGate {
+                if !nonDeskGate.isEmpty {
+                    var preserved = item
+                    preserved["hooks"] = nonDeskGate
+                    result.append(preserved)
+                }
+                if !inserted {
                     result.append(replacement)
-                    replaced = true
+                    inserted = true
                 }
             } else {
                 result.append(item)
             }
         }
-        if !replaced {
+        if !inserted {
             result.append(replacement)
         }
         return result
@@ -703,12 +978,16 @@ enum HookInspector {
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        var root: [String: Any] = [:]
-        if let data = try? Data(contentsOf: url),
-           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        var root: [String: Any]
+        switch loadExistingJSONDictionary(at: url) {
+        case .success(let parsed):
             root = parsed
+        case .failure(let err):
+            fputs("DeskGate refused to overwrite malformed JSON at \(path): \(err.localizedDescription)\n", stderr)
+            return false
         }
 
+        let quotedBin = shellEscapeCommandPath(binaryPath)
         root["desk-gate"] = [
             "PreToolUse": [
                 [
@@ -716,7 +995,7 @@ enum HookInspector {
                     "hooks": [
                         [
                             "type": "command",
-                            "command": "\(binaryPath) hook antigravity pre-tool",
+                            "command": "\(quotedBin) hook antigravity pre-tool",
                             "timeout": 600
                         ]
                     ]
@@ -725,7 +1004,7 @@ enum HookInspector {
             "Stop": [
                 [
                     "type": "command",
-                    "command": "\(binaryPath) hook antigravity stop",
+                    "command": "\(quotedBin) hook antigravity stop",
                     "timeout": 15
                 ]
             ]
@@ -738,18 +1017,26 @@ enum HookInspector {
             try out.write(to: url, options: .atomic)
             // Also symlink hooks.json into any T3 Code isolated Antigravity profile directories
             // (matching how T3 Code symlinks mcp_config.json and skills from ~/.gemini/config/).
-            let t3ProvidersDir = FileManager.default.homeDirectoryForCurrentUser
+            let fm = FileManager.default
+            let t3ProvidersDir = fm.homeDirectoryForCurrentUser
                 .appendingPathComponent(".t3/userdata/providers/antigravity", isDirectory: true)
-            if let profiles = try? FileManager.default.contentsOfDirectory(at: t3ProvidersDir, includingPropertiesForKeys: nil) {
+            if let profiles = try? fm.contentsOfDirectory(at: t3ProvidersDir, includingPropertiesForKeys: nil) {
                 for profile in profiles {
                     let cfgDir = profile.appendingPathComponent("config", isDirectory: true)
                     var isDir: ObjCBool = false
-                    if FileManager.default.fileExists(atPath: cfgDir.path, isDirectory: &isDir), isDir.boolValue {
+                    if fm.fileExists(atPath: cfgDir.path, isDirectory: &isDir), isDir.boolValue {
                         let linkURL = cfgDir.appendingPathComponent("hooks.json")
-                        if FileManager.default.fileExists(atPath: linkURL.path) || (try? FileManager.default.destinationOfSymbolicLink(atPath: linkURL.path)) != nil {
-                            try? FileManager.default.removeItem(at: linkURL)
+                        if let currentDest = try? fm.destinationOfSymbolicLink(atPath: linkURL.path) {
+                            if currentDest == url.path {
+                                continue
+                            }
+                            try? fm.removeItem(at: linkURL)
+                        } else if fm.fileExists(atPath: linkURL.path) {
+                            // Preserve any existing non-symlink file as a backup instead of deleting it
+                            let backupURL = cfgDir.appendingPathComponent("hooks.json.bak.\(Int(Date().timeIntervalSince1970))")
+                            try? fm.moveItem(at: linkURL, to: backupURL)
                         }
-                        try? FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: url)
+                        try? fm.createSymbolicLink(at: linkURL, withDestinationURL: url)
                     }
                 }
             }

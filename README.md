@@ -15,9 +15,9 @@ When AI coding agents take over your mouse and keyboard, they normally do it wit
 - **Configurable Countdown, Ask Every Time & Waiting Timer (`+30s` / `+1m` / `+5m`)**:
   - Default **10s Auto-Countdown** with a circular ring so you can lift your hands, or tap **Allow**, **Deny**, or **+30s / +1m / +5m**.
   - Waiting collapses to compact notch wings (`Gemini waiting · 4m 59s  [+30s] [Allow] [×]`) and re-expands cleanly into a fresh countdown before acting.
-- **Exclusive Single-Agent Headed Coordination**:
-  - Guarantees strictly **one agent** can hold headed desktop control at a time.
-  - If a second agent requests headed control while another agent holds an active lease, it queues politely until the active turn finishes — and manual handoffs atomically revoke the previous lease so agents never fight over your mouse.
+- **Exclusive Single-Agent Headed Coordination (Cooperative Hook Enforcement)**:
+  - Coordinates hooked agents so only one agent holds headed desktop control at a time across Codex, Gemini / Antigravity, and Claude Code.
+  - If a second hooked agent requests headed control while another agent holds an active lease, it queues politely in the **Next in Line** notch view until the active turn finishes — and manual **Stop** / handoffs atomically revoke the previous lease. *(DeskGate is a cooperative lifecycle-hook gatekeeper rather than a kernel/OS-level input sandbox; agents must invoke desktop tools through their configured hooks.)*
 - **Active Control Ear + Handback Confirmation**:
   - Compact notch ear (`Codex active  [Stop]`) while an agent holds a turn lease, followed by a subtle chime and handback flash (`Codex finished · Desktop is yours`) on turn completion.
 - **Zero-Idle-Daemon Architecture**:

@@ -186,11 +186,10 @@ final class SettingsStore: ObservableObject {
           read -k 1 "?Press any key to close..."
         fi
         """
-        do {
-            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        if let scriptData = script.data(using: .utf8),
+           SecureFileIO.writePrivateFile(scriptData, to: scriptURL, permissions: 0o700) {
             NSWorkspace.shared.open(scriptURL)
-        } catch {
+        } else {
             // Fallback: reveal hooks.json so user can inspect
             revealPath("\(FileManager.default.homeDirectoryForCurrentUser.path)/.codex/hooks.json")
         }

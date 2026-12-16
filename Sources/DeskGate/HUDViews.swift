@@ -441,6 +441,12 @@ final class RequestHUDModel: ObservableObject {
 
 struct RequestHUDView: View {
     @ObservedObject var model: RequestHUDModel
+    let surfaceStyle: HUDSurfaceStyle
+
+    init(model: RequestHUDModel, surfaceStyle: HUDSurfaceStyle? = nil) {
+        self.model = model
+        self.surfaceStyle = surfaceStyle ?? model.surfaceStyle
+    }
 
     var body: some View {
         Group {
@@ -457,10 +463,10 @@ struct RequestHUDView: View {
 
     @ViewBuilder
     private func queuedContainer(activeAgent: String) -> some View {
-        let isBlack = model.surfaceStyle.isBlackIsland
+        let isBlack = surfaceStyle.isBlackIsland
 
         let activeLeft = HStack(spacing: 7) {
-            Image(systemName: "cursorarrow.fill")
+            Image(systemName: "cursorarrow.click")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Color(red: 0.04, green: 0.52, blue: 1.0))
             Text("\(activeAgent) active")
@@ -504,7 +510,7 @@ struct RequestHUDView: View {
             )
         }
 
-        switch model.surfaceStyle {
+        switch surfaceStyle {
         case .hardwareNotch(let notchW, let notchH):
             VStack(spacing: 0) {
                 // Top ear band flanking the physical MacBook camera notch: keeps active agent + Stop visible!
@@ -582,9 +588,9 @@ struct RequestHUDView: View {
 
     @ViewBuilder
     private var promptContainer: some View {
-        let isBlack = model.surfaceStyle.isBlackIsland
+        let isBlack = surfaceStyle.isBlackIsland
         // Clear the ENTIRE physical camera notch height + 8pt breathing room so zero content sits behind the notch.
-        let topPadding: CGFloat = model.surfaceStyle.isHardwareNotch ? (model.surfaceStyle.notchHeight + 8) : 14
+        let topPadding: CGFloat = surfaceStyle.isHardwareNotch ? (surfaceStyle.notchHeight + 8) : 14
 
         let content = VStack(alignment: .leading, spacing: model.conflictNote == nil ? 13 : 10) {
             // Top Row: Agent Glyph + Calm Copy + Circular Countdown Ring
@@ -665,7 +671,7 @@ struct RequestHUDView: View {
         .padding(.bottom, 14)
         .padding(.horizontal, 16)
 
-        switch model.surfaceStyle {
+        switch surfaceStyle {
         case .hardwareNotch:
             content
                 .padding(.horizontal, 12) // Space for left & right concave fillets
@@ -703,7 +709,7 @@ struct RequestHUDView: View {
 
     @ViewBuilder
     private var snoozedContainer: some View {
-        let isBlack = model.surfaceStyle.isBlackIsland
+        let isBlack = surfaceStyle.isBlackIsland
         let defaultBump = model.config.snoozePresets.min() ?? 30
 
         let leftWing = HStack(spacing: 7) {
@@ -742,7 +748,7 @@ struct RequestHUDView: View {
             .buttonStyle(.plain)
         }
 
-        switch model.surfaceStyle {
+        switch surfaceStyle {
         case .hardwareNotch(let notchW, _):
             SymmetricNotchWings(notchWidth: notchW, earWidth: NotchWingMetrics.snoozeEarWidth) {
                 leftWing
@@ -789,7 +795,7 @@ struct ActivePillView: View {
 
         let leftEar = HStack(spacing: 7) {
             if isBlack {
-                Image(systemName: "cursorarrow.fill")
+                Image(systemName: "cursorarrow.click")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(Color(red: 0.04, green: 0.52, blue: 1.0))
             } else {
@@ -797,7 +803,7 @@ struct ActivePillView: View {
                     Circle()
                         .fill(Color.accentColor.opacity(0.14))
                         .frame(width: 20, height: 20)
-                    Image(systemName: "cursorarrow.fill")
+                    Image(systemName: "cursorarrow.click")
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(Color.accentColor)
                 }

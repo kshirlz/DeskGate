@@ -73,6 +73,7 @@ desk-gate config set snoozePresets 30,60,300
 desk-gate config set exclusiveControl true  # single-agent headed lock
 desk-gate config set gateHeadless false     # only prompt on cursor/focus takeover
 desk-gate config set position notch         # notch (default) | top-right | bottom-right
+desk-gate config set showOnAllDisplays true # mirror HUD across all connected displays
 desk-gate config set enabled false          # temporarily bypass gating
 
 # Emergency manual stop / release

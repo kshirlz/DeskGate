@@ -972,6 +972,17 @@ private struct GeneralTabView: View {
 
             Divider().padding(.leading, 16)
 
+            SettingsRow(
+                title: "Show HUD on all displays",
+                subtitle: "Mirror prompts, active control pill, and toasts across every connected screen"
+            ) {
+                Toggle("", isOn: $store.config.showOnAllDisplays)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+
+            Divider().padding(.leading, 16)
+
             SettingsRow(title: "Show active control pill") {
                 Toggle("", isOn: $store.config.showActiveIndicator)
                     .toggleStyle(.switch)

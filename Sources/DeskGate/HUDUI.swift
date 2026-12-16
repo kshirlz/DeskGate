@@ -48,6 +48,16 @@ enum HUDPlacement {
         return NSScreen.main ?? NSScreen.screens.first
     }
 
+    static func targetScreens(showOnAllDisplays: Bool) -> [NSScreen] {
+        if showOnAllDisplays, !NSScreen.screens.isEmpty {
+            return NSScreen.screens
+        }
+        if let single = targetScreen() {
+            return [single]
+        }
+        return []
+    }
+
     static func hardwareNotchSize(for screen: NSScreen) -> NSSize? {
         guard screen.safeAreaInsets.top > 0,
               let left = screen.auxiliaryTopLeftArea,
@@ -215,7 +225,13 @@ enum HUDRunner {
             Thread.sleep(forTimeInterval: 0.7)
             return
         }
-        let controller = ToastController(agentName: agentName, message: message, kind: kind, position: config.position)
+        let controller = ToastController(
+            agentName: agentName,
+            message: message,
+            kind: kind,
+            position: config.position,
+            showOnAllDisplays: config.showOnAllDisplays
+        )
         controller.run()
     }
 
@@ -325,6 +341,7 @@ enum HUDRunner {
                 message: "\(agentName) finished · Desktop is yours",
                 kind: .done,
                 position: cfg.position,
+                showOnAllDisplays: cfg.showOnAllDisplays,
                 duration: durationOverride ?? 2.6
             )
             controller.run()
@@ -335,6 +352,7 @@ enum HUDRunner {
                 message: "Stopped \(agentName) control",
                 kind: .stopped,
                 position: cfg.position,
+                showOnAllDisplays: cfg.showOnAllDisplays,
                 duration: durationOverride ?? 2.6
             )
             controller.run()
@@ -348,14 +366,20 @@ enum HUDRunner {
 // MARK: - 1. Request & Snooze HUD Controller
 
 private final class RequestHUDController: NSObject {
+    private struct DisplayHUD {
+        let screen: NSScreen
+        let style: HUDSurfaceStyle
+        let panel: NonActivatingPanel
+    }
+
     private let sessionId: String
     private let agentName: String
     private let toolLabel: String
     private let actionSummary: String
     private let conflictNote: String?
     private let config: DeskGateConfig
-    private let targetScreen: NSScreen?
-    private let surfaceStyle: HUDSurfaceStyle
+    private let targetScreens: [NSScreen]
+    private let primaryStyle: HUDSurfaceStyle
     private let initialPhase: RequestHUDModel.Phase
     private let initialSnoozeSeconds: Double
     private let previewOnly: Bool
@@ -363,7 +387,7 @@ private final class RequestHUDController: NSObject {
     private var queuedBehindSessionId: String?
 
     private var model: RequestHUDModel!
-    private var panel: NonActivatingPanel!
+    private var displays: [DisplayHUD] = []
     private var timer: Timer?
     private var elapsedPreviewSeconds: Double = 0
     private var elapsedQueueSeconds: Double = 0
@@ -395,8 +419,9 @@ private final class RequestHUDController: NSObject {
         self.queuedBehindSessionId = queuedBehindSessionId
         self.previewOnly = previewOnly
         self.autoDismissAfter = autoDismissAfter
-        self.targetScreen = HUDPlacement.targetScreen()
-        self.surfaceStyle = HUDPlacement.surfaceStyle(for: config.position, screen: targetScreen)
+        let screens = HUDPlacement.targetScreens(showOnAllDisplays: config.showOnAllDisplays)
+        self.targetScreens = screens
+        self.primaryStyle = HUDPlacement.surfaceStyle(for: config.position, screen: screens.first)
         super.init()
     }
 
@@ -407,10 +432,10 @@ private final class RequestHUDController: NSObject {
         }
     }
 
-    private func contentSize(for phase: RequestHUDModel.Phase) -> NSSize {
+    private func contentSize(for phase: RequestHUDModel.Phase, style: HUDSurfaceStyle) -> NSSize {
         switch phase {
         case .queued:
-            switch surfaceStyle {
+            switch style {
             case .hardwareNotch(let notchW, let notchH):
                 // Match ActivePillView width exactly so the notch drops cleanly downward with zero horizontal jitter
                 let totalW = notchW + 16 + (NotchWingMetrics.activeEarWidth * 2) + 24
@@ -421,7 +446,7 @@ private final class RequestHUDController: NSObject {
 
         case .prompt:
             let hasConflict = conflictNote != nil
-            switch surfaceStyle {
+            switch style {
             case .hardwareNotch(_, let notchH):
                 // Full notch clearance + 8pt top pad + content (~100pt / 134pt with conflict)
                 return NSSize(width: 416, height: notchH + (hasConflict ? 140 : 106))
@@ -432,7 +457,7 @@ private final class RequestHUDController: NSObject {
             }
 
         case .snoozed:
-            switch surfaceStyle {
+            switch style {
             case .hardwareNotch(let notchW, let notchH):
                 let totalW = notchW + 16 + (NotchWingMetrics.snoozeEarWidth * 2) + 24
                 return NSSize(width: totalW, height: max(38, notchH + 4))
@@ -451,7 +476,7 @@ private final class RequestHUDController: NSObject {
             subtitle: subtitle,
             conflictNote: conflictNote,
             config: config,
-            surfaceStyle: surfaceStyle,
+            surfaceStyle: primaryStyle,
             initialSeconds: initSecs,
             onAllow: { [weak self] in self?.finish(with: .allow) },
             onDeny: { [weak self] in
@@ -468,17 +493,24 @@ private final class RequestHUDController: NSObject {
         )
         model.phase = initialPhase
 
-        let size = contentSize(for: initialPhase)
-        let frame = HUDPlacement.panelFrame(for: size, position: config.position, style: surfaceStyle, screen: targetScreen)
-        panel = NonActivatingPanel(contentRect: frame, isHardwareNotch: surfaceStyle.isHardwareNotch)
-        installHostingView(contentSize: size)
+        displays = targetScreens.map { screen in
+            let style = HUDPlacement.surfaceStyle(for: config.position, screen: screen)
+            let size = contentSize(for: initialPhase, style: style)
+            let frame = HUDPlacement.panelFrame(for: size, position: config.position, style: style, screen: screen)
+            let panel = NonActivatingPanel(contentRect: frame, isHardwareNotch: style.isHardwareNotch)
+            let entry = DisplayHUD(screen: screen, style: style, panel: panel)
+            installHostingView(for: entry, contentSize: size)
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            return entry
+        }
 
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.18
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            panel.animator().alphaValue = 1.0
+            for entry in displays {
+                entry.panel.animator().alphaValue = 1.0
+            }
         }
 
         if initialPhase == .prompt {
@@ -494,26 +526,31 @@ private final class RequestHUDController: NSObject {
 
         NSApplication.shared.run()
         timer?.invalidate()
-        panel.orderOut(nil)
+        for entry in displays {
+            entry.panel.orderOut(nil)
+        }
+        displays.removeAll()
         return outcome
     }
 
-    private func installHostingView(contentSize: NSSize) {
-        let root = PaddedHUDHost(contentSize: contentSize, style: surfaceStyle) {
-            RequestHUDView(model: self.model)
+    private func installHostingView(for entry: DisplayHUD, contentSize: NSSize) {
+        let root = PaddedHUDHost(contentSize: contentSize, style: entry.style) {
+            RequestHUDView(model: self.model, surfaceStyle: entry.style)
         }
         let hosting = NSHostingView(rootView: root)
-        hosting.frame = NSRect(origin: .zero, size: panel.frame.size)
+        hosting.frame = NSRect(origin: .zero, size: entry.panel.frame.size)
         hosting.autoresizingMask = [.width, .height]
-        panel.contentView = hosting
+        entry.panel.contentView = hosting
     }
 
     private func transitionTo(phase: RequestHUDModel.Phase) {
         model.phase = phase
-        let size = contentSize(for: phase)
-        let frame = HUDPlacement.panelFrame(for: size, position: config.position, style: surfaceStyle, screen: targetScreen)
-        installHostingView(contentSize: size)
-        panel.setFrame(frame, display: true, animate: true)
+        for entry in displays {
+            let size = contentSize(for: phase, style: entry.style)
+            let frame = HUDPlacement.panelFrame(for: size, position: config.position, style: entry.style, screen: entry.screen)
+            installHostingView(for: entry, contentSize: size)
+            entry.panel.setFrame(frame, display: true, animate: true)
+        }
     }
 
     private func enterSnooze(seconds: Int) {
@@ -644,7 +681,7 @@ private final class ActivePillController: NSObject {
     private let agentName: String
     private let positionOverride: HUDPosition?
     private let previewDuration: Double?
-    private var panel: NonActivatingPanel!
+    private var panels: [NonActivatingPanel] = []
     private var timer: Timer?
     private var sigSource: DispatchSourceSignal?
 
@@ -659,32 +696,34 @@ private final class ActivePillController: NSObject {
     func run() {
         let config = DeskGateConfig.load()
         let pos = positionOverride ?? config.position
-        let screen = HUDPlacement.targetScreen()
-        let style = HUDPlacement.surfaceStyle(for: pos, screen: screen)
-
-        let contentSize: NSSize
-        switch style {
-        case .hardwareNotch(let notchW, let notchH):
-            let totalW = notchW + 16 + (NotchWingMetrics.activeEarWidth * 2) + 24
-            contentSize = NSSize(width: totalW, height: max(36, notchH + 3))
-        case .floatingIsland, .cornerGlass:
-            contentSize = NSSize(width: 214, height: 36)
-        }
-
-        let frame = HUDPlacement.panelFrame(for: contentSize, position: pos, style: style, screen: screen)
-        panel = NonActivatingPanel(contentRect: frame, isHardwareNotch: style.isHardwareNotch)
-
+        let screens = HUDPlacement.targetScreens(showOnAllDisplays: config.showOnAllDisplays)
         let agent = self.agentName
-        let root = PaddedHUDHost(contentSize: contentSize, style: style) { [weak self] in
-            ActivePillView(agentName: agent, surfaceStyle: style) {
-                self?.onStop()
+
+        panels = screens.map { screen in
+            let style = HUDPlacement.surfaceStyle(for: pos, screen: screen)
+            let contentSize: NSSize
+            switch style {
+            case .hardwareNotch(let notchW, let notchH):
+                let totalW = notchW + 16 + (NotchWingMetrics.activeEarWidth * 2) + 24
+                contentSize = NSSize(width: totalW, height: max(36, notchH + 3))
+            case .floatingIsland, .cornerGlass:
+                contentSize = NSSize(width: 214, height: 36)
             }
+
+            let frame = HUDPlacement.panelFrame(for: contentSize, position: pos, style: style, screen: screen)
+            let panel = NonActivatingPanel(contentRect: frame, isHardwareNotch: style.isHardwareNotch)
+            let root = PaddedHUDHost(contentSize: contentSize, style: style) { [weak self] in
+                ActivePillView(agentName: agent, surfaceStyle: style) {
+                    self?.onStop()
+                }
+            }
+            let hosting = NSHostingView(rootView: root)
+            hosting.frame = NSRect(origin: .zero, size: frame.size)
+            hosting.autoresizingMask = [.width, .height]
+            panel.contentView = hosting
+            panel.orderFrontRegardless()
+            return panel
         }
-        let hosting = NSHostingView(rootView: root)
-        hosting.frame = NSRect(origin: .zero, size: frame.size)
-        hosting.autoresizingMask = [.width, .height]
-        panel.contentView = hosting
-        panel.orderFrontRegardless()
 
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
@@ -729,7 +768,10 @@ private final class ActivePillController: NSObject {
 
     private func stopAndExit() {
         timer?.invalidate()
-        panel?.orderOut(nil)
+        for panel in panels {
+            panel.orderOut(nil)
+        }
+        panels.removeAll()
         if previewDuration != nil {
             NSApplication.shared.stop(nil)
             if let ev = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
@@ -748,59 +790,73 @@ private final class ToastController: NSObject {
     private let message: String
     private let kind: ToastKind
     private let position: HUDPosition
+    private let showOnAllDisplays: Bool
     private let duration: Double
-    private var panel: NonActivatingPanel!
+    private var panels: [NonActivatingPanel] = []
 
-    init(agentName: String, message: String, kind: ToastKind, position: HUDPosition, duration: Double = 2.8) {
+    init(
+        agentName: String,
+        message: String,
+        kind: ToastKind,
+        position: HUDPosition,
+        showOnAllDisplays: Bool = true,
+        duration: Double = 2.8
+    ) {
         self.agentName = agentName
         self.message = message
         self.kind = kind
         self.position = position
+        self.showOnAllDisplays = showOnAllDisplays
         self.duration = duration
         super.init()
     }
 
     func run() {
-        let screen = HUDPlacement.targetScreen()
-        let style = HUDPlacement.surfaceStyle(for: position, screen: screen)
+        let screens = HUDPlacement.targetScreens(showOnAllDisplays: showOnAllDisplays)
+        panels = screens.map { screen in
+            let style = HUDPlacement.surfaceStyle(for: position, screen: screen)
+            let contentSize: NSSize
+            switch style {
+            case .hardwareNotch(let notchW, let notchH):
+                let totalW = notchW + 16 + (NotchWingMetrics.toastEarWidth * 2) + 24
+                contentSize = NSSize(width: totalW, height: max(36, notchH + 3))
+            case .floatingIsland, .cornerGlass:
+                contentSize = NSSize(width: 292, height: 38)
+            }
 
-        let contentSize: NSSize
-        switch style {
-        case .hardwareNotch(let notchW, let notchH):
-            let totalW = notchW + 16 + (NotchWingMetrics.toastEarWidth * 2) + 24
-            contentSize = NSSize(width: totalW, height: max(36, notchH + 3))
-        case .floatingIsland, .cornerGlass:
-            contentSize = NSSize(width: 292, height: 38)
+            let frame = HUDPlacement.panelFrame(for: contentSize, position: position, style: style, screen: screen)
+            let panel = NonActivatingPanel(contentRect: frame, isHardwareNotch: style.isHardwareNotch)
+            let root = PaddedHUDHost(contentSize: contentSize, style: style) {
+                ToastHUDView(
+                    agentName: self.agentName,
+                    message: self.message,
+                    kind: self.kind,
+                    surfaceStyle: style
+                )
+            }
+            let hosting = NSHostingView(rootView: root)
+            hosting.frame = NSRect(origin: .zero, size: frame.size)
+            hosting.autoresizingMask = [.width, .height]
+            panel.contentView = hosting
+            panel.alphaValue = 0
+            panel.orderFrontRegardless()
+            return panel
         }
-
-        let frame = HUDPlacement.panelFrame(for: contentSize, position: position, style: style, screen: screen)
-        panel = NonActivatingPanel(contentRect: frame, isHardwareNotch: style.isHardwareNotch)
-
-        let root = PaddedHUDHost(contentSize: contentSize, style: style) {
-            ToastHUDView(
-                agentName: self.agentName,
-                message: self.message,
-                kind: self.kind,
-                surfaceStyle: style
-            )
-        }
-        let hosting = NSHostingView(rootView: root)
-        hosting.frame = NSRect(origin: .zero, size: frame.size)
-        hosting.autoresizingMask = [.width, .height]
-        panel.contentView = hosting
-        panel.alphaValue = 0
-        panel.orderFrontRegardless()
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.2
-            panel.animator().alphaValue = 1.0
+            for panel in panels {
+                panel.animator().alphaValue = 1.0
+            }
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
             guard let self = self else { return }
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.3
-                self.panel.animator().alphaValue = 0
+                for panel in self.panels {
+                    panel.animator().alphaValue = 0
+                }
             }, completionHandler: {
                 NSApplication.shared.stop(nil)
                 if let ev = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
@@ -810,7 +866,10 @@ private final class ToastController: NSObject {
         }
 
         NSApplication.shared.run()
-        panel.orderOut(nil)
+        for panel in panels {
+            panel.orderOut(nil)
+        }
+        panels.removeAll()
     }
 }
 

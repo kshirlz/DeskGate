@@ -147,7 +147,7 @@ case "status":
     print("  Mode:           \(config.mode.rawValue) (countdown: \(config.countdownSeconds)s, manual timeout: \(config.manualTimeoutSeconds)s)")
     print("  Retry presets:  \(config.snoozePresets.map { formatDurationShort($0) }.joined(separator: ", "))")
     print("  Gate read-only: \(config.gateReadOnly)")
-    print("  Position:       \(config.position.rawValue)")
+    print("  Position:       \(config.position.rawValue) (\(config.showOnAllDisplays ? "all displays" : "active display"))")
     print("  Config file:    \(DeskGateConfig.configFile.path)")
     if leases.isEmpty {
         print("  Active leases:  none")
@@ -170,7 +170,7 @@ case "doctor":
     print("DeskGate Doctor")
     print("  App bundle:     \(appExists ? "/Applications/DeskGate.app (installed)" : "not installed")")
     print("  CLI binary:     \(binPath) -> \(resolvedBin)")
-    print("  Gating enabled: \(config.enabled) (mode=\(config.mode.rawValue), position=\(config.position.rawValue))")
+    print("  Gating enabled: \(config.enabled) (mode=\(config.mode.rawValue), position=\(config.position.rawValue), allDisplays=\(config.showOnAllDisplays))")
     print("  Agent hooks:")
     for hook in HookInspector.inspectAll() {
         let mark = !hook.isHooked ? "MISSING" : (hook.needsApproval ? "APPROVE" : "OK")

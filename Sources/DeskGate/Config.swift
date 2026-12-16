@@ -81,6 +81,9 @@ struct DeskGateConfig: Codable, Equatable {
     /// HUD style & placement on the active display. Defaults to Dynamic Notch.
     var position: HUDPosition = .notch
 
+    /// When true, mirrors prompts, active control pills, and completion toasts across every connected display.
+    var showOnAllDisplays: Bool = true
+
     /// Enforce that strictly one agent can hold headed desktop control at a time.
     /// Other agents politely queue until the active lease finishes, and handoffs revoke prior leases.
     var exclusiveControl: Bool = true
@@ -109,6 +112,7 @@ struct DeskGateConfig: Codable, Equatable {
         requestSound = try c.decodeIfPresent(String.self, forKey: .requestSound) ?? "Ping"
         doneSound = try c.decodeIfPresent(String.self, forKey: .doneSound) ?? "Glass"
         position = try c.decodeIfPresent(HUDPosition.self, forKey: .position) ?? .notch
+        showOnAllDisplays = try c.decodeIfPresent(Bool.self, forKey: .showOnAllDisplays) ?? true
         exclusiveControl = try c.decodeIfPresent(Bool.self, forKey: .exclusiveControl) ?? true
         queueWaitSeconds = try c.decodeIfPresent(Int.self, forKey: .queueWaitSeconds) ?? 60
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
@@ -256,6 +260,11 @@ struct DeskGateConfig: Codable, Equatable {
                 return .failure(.invalidValue("position must be notch, top-right, top-center, or bottom-right"))
             }
             position = pos
+        case "showOnAllDisplays", "allDisplays", "allScreens":
+            guard let b = parseBool(value) else {
+                return .failure(.invalidValue("showOnAllDisplays must be true or false"))
+            }
+            showOnAllDisplays = b
         case "exclusiveControl", "exclusive":
             guard let b = parseBool(value) else {
                 return .failure(.invalidValue("exclusiveControl must be true or false"))
